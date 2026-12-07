@@ -89,6 +89,8 @@ export type PuppetServiceOptions = PUPPET.PuppetOptions & {
 
 const ResetLoginTimeout = 30 * 1000
 const ResetReadyTimeout = 20 * 1000 // normally ready comes 15 seconds after login
+// Lets an accompanying stream error and its own reconnect settle before an ended ordinary stream is reset.
+const OrdinaryStreamResetDelay = 3 * 1000
 const TRACKED_LISTENER_EVENTS = new Set([ ...Object.keys(PUPPET.types.CHAT_EVENT_DICT), 'ready', 'dong' ])
 // Backoff for retrying an SDK-owned write of one event; length is the retry count.
 const EVENT_WRITE_RETRY_DELAYS_MS: readonly number[] = [ 100, 500, 2000 ]
@@ -207,6 +209,7 @@ class PuppetService extends PUPPET.Puppet {
   private readonly recovery: RecoveryGate
   private recoveryTimer?: NodeJS.Timeout
   private inactivityTimer?: NodeJS.Timeout
+  private ordinaryStreamResetTimer?: NodeJS.Timeout
   private recoveryStopped = true
   private recoveryProcessedSeq = 0
   // A skipped event whose cursor could not be written; restart preparation must commit it.
@@ -699,6 +702,7 @@ class PuppetService extends PUPPET.Puppet {
     clearTimeout(this.recoveryTimer)
     clearTimeout(this.inactivityTimer)
     this.recoveryTimer = undefined
+    this.cancelOrdinaryStreamReset()
     this.stopHealthCheck()
     if (!manager) { throw new Error('Cannot prepare restart without a grpc manager') }
     manager.stopStream({ throwOnError: true, preventRestart: true })
@@ -760,6 +764,7 @@ class PuppetService extends PUPPET.Puppet {
     const starting = this.startingTask
     this.stopRecovery('Puppet stopped')
     this.suspendEventProcessing()
+    this.cancelOrdinaryStreamReset()
     this.stopHealthCheck()
     grpcManager?.cancelLifecycleCalls()
     try { grpcManager?.stopStream({ preventRestart: true }) } catch (error) {
@@ -1199,7 +1204,7 @@ class PuppetService extends PUPPET.Puppet {
           this.transportStart?.fail(new Error('Initial transport stream ended'))
           return
         }
-        if (this.recovery.enabled) { this.requestRecovery(client) }
+        if (this.recovery.enabled) { this.requestRecovery(client) } else { this.scheduleOrdinaryStreamReset(client, 'end') }
         this.log.verbose('PuppetService', 'bridgeGrpcEventStream() eventStream.on(end)')
       })
       .on('error', (e: unknown) => {
@@ -1240,7 +1245,7 @@ class PuppetService extends PUPPET.Puppet {
           this.transportStart?.fail(new Error('Initial transport stream cancelled'))
           return
         }
-        if (this.recovery.enabled) { this.requestRecovery(client) }
+        if (this.recovery.enabled) { this.requestRecovery(client) } else { this.scheduleOrdinaryStreamReset(client, 'cancel') }
         this.log.verbose('PuppetService', 'bridgeGrpcEventStream() eventStream.on(cancel), %s', JSON.stringify(args))
       })
   }
@@ -5094,6 +5099,35 @@ class PuppetService extends PUPPET.Puppet {
   private waitingForLogin = false
   private waitingForReady = false
   private reconnectIndicator: BooleanIndicator
+
+  /**
+   * Ordinary mode has no transport-owned recovery, and a stream that ends with an OK status (e.g. the
+   * provider process exiting) emits no `error`. Without this an ended stream stays dead until the watchdog.
+   */
+  private scheduleOrdinaryStreamReset (client: GrpcManager, reason: 'end' | 'cancel'): void {
+    if (this.ordinaryStreamResetTimer) { return }
+    this.ordinaryStreamResetTimer = setTimeout((): void => {
+      this.ordinaryStreamResetTimer = undefined
+      const stream = client.eventStream
+      // A destroyed stream's late end, or one already replaced by a reconnect, must not reset again.
+      const streamAlive = !!stream && !stream.destroyed && !stream.readableEnded
+      if (client !== this._grpcManager || this.restartRequested || this.endpointReplacement || this.recovery.enabled
+        || !this.isLoggedIn || this.reconnectIndicator.value() || streamAlive) {
+        this.log.info('PuppetService', 'ordinary event stream %s, reset skipped', reason)
+        return
+      }
+      this.log.warn('PuppetService', 'ordinary event stream %s, resetting event stream', reason)
+      this.reset().catch((error: unknown): void => {
+        this.log.error('PuppetService', 'ordinary event stream reset failed: %s', error)
+      })
+    }, OrdinaryStreamResetDelay)
+  }
+
+  private cancelOrdinaryStreamReset (): void {
+    clearTimeout(this.ordinaryStreamResetTimer)
+    this.ordinaryStreamResetTimer = undefined
+  }
+
   override async reset (): Promise<void> {
     if (this.endpointReplacement) { return }
     if (this.restartRequested) { return }
