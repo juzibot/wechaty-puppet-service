@@ -107,7 +107,7 @@ test('recovery mode stream loss keeps the recovery path', async t => {
 test('real gRPC: an ordinary stream ended by the server reconnects once and does not loop', async t => {
   const server = new grpc.Server()
   const calls: Array<grpc.ServerWritableStream<puppet.EventRequest, puppet.EventResponse>> = []
-  const write = (call: grpc.ServerWritableStream<puppet.EventRequest, puppet.EventResponse>, type: number, payload: object): void => {
+  const write = (call: grpc.ServerWritableStream<puppet.EventRequest, puppet.EventResponse>, type: puppet.EventTypeMap[keyof puppet.EventTypeMap], payload: object): void => {
     const event = new puppet.EventResponse()
     event.setType(type)
     event.setPayload(JSON.stringify(payload))
