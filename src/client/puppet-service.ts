@@ -206,7 +206,12 @@ function isUnimplementedBatchError (error: unknown): boolean {
   if (getGrpcStatusCode(error) === GRPC_STATUS_UNIMPLEMENTED) {
     return true
   }
-  return /\b12\s+UNIMPLEMENTED\b|\bUNIMPLEMENTED\b/i.test(getErrorMessage(error))
+  return /\bUNIMPLEMENTED\b/i.test(getErrorMessage(error))
+}
+
+function isUpstreamTransportError (error: unknown): boolean {
+  const code = getGrpcStatusCode(error)
+  return code !== undefined && NON_ISOLATABLE_GRPC_STATUS_CODES.has(code)
 }
 
 function isIsolatableRoomFallbackError (error: unknown): boolean {
@@ -214,7 +219,7 @@ function isIsolatableRoomFallbackError (error: unknown): boolean {
   if (code === GRPC_STATUS_NOT_FOUND) {
     return true
   }
-  if (code !== undefined && NON_ISOLATABLE_GRPC_STATUS_CODES.has(code)) {
+  if (isUpstreamTransportError(error)) {
     return false
   }
   return /\binvalid roomId\b|\broom\b.*\bnot found\b|\broom not found\b/i.test(getErrorMessage(error))
@@ -3675,6 +3680,10 @@ class PuppetService extends PUPPET.Puppet {
             result.set(roomId, payload)
             fallbackSuccessCount++
           } catch (fallbackError) {
+            if (isUpstreamTransportError(fallbackError)) {
+              this.log.error('PuppetService', 'roomRawPayload(%s) hit upstream transport error during batch fallback, aborting fallback: %s', roomId, fallbackError)
+              throw fallbackError
+            }
             this.log.warn('PuppetService', 'roomRawPayload(%s) failed during batch fallback, skip this room: %s', roomId, fallbackError)
             if (firstNonIsolatableFallbackError === undefined && !isIsolatableRoomFallbackError(fallbackError)) {
               firstNonIsolatableFallbackError = fallbackError

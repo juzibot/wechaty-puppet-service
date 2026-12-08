@@ -189,6 +189,34 @@ test('batchRoomRawPayload still rejects when batchRoomPayload fails with UNAVAIL
   )
 })
 
+test('batchRoomRawPayload rejects immediately on transport UNAVAILABLE even after partial fallback success', async t => {
+  const puppet = createBatchRoomFallbackPuppet(
+    async roomId => {
+      if (roomId === 'room-ok') {
+        return { id: roomId }
+      }
+      throw createGrpcError('14 UNAVAILABLE: upstream transport closed', 14)
+    },
+    {
+      batchError: createGrpcError(
+        '12 UNIMPLEMENTED: The server does not implement the method /wechaty.Puppet/BatchRoomPayload',
+        12,
+      ),
+    },
+  )
+
+  await t.rejects(
+    puppet.batchRoomRawPayload([ 'room-ok', 'room-down', 'room-after' ]),
+    /14 UNAVAILABLE: upstream transport closed/,
+    'does not swallow transport unavailability after partial per-room fallback success',
+  )
+  t.equal(
+    (puppet.roomRawPayload as any).callCount,
+    2,
+    'stops per-room fallback loop once upstream transport becomes unavailable',
+  )
+})
+
 let callInviteWithMediaTestId = 0
 
 function createCallInviteWithMediaPuppet (
