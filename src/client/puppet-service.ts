@@ -98,6 +98,7 @@ const EVENT_WRITE_RETRY_DELAYS_MS: readonly number[] = [ 100, 500, 2000 ]
 // single attempt each until one write succeeds, so a dead store cannot stall the stream.
 const EVENT_WRITE_BREAKER_THRESHOLD = 3
 const EVENT_TYPE_NAMES = new Map<number, string>(Object.entries(grpcPuppet.EventType).map(([ name, value ]) => [ value as number, name ]))
+const WORK_LOGIN_SCAN_TOKEN = /^puppet_work(?:easy|hermit|remora|mate|pro|zen)_/
 const CLEAR_EVENT_METADATA: ReadonlyMap<string, undefined> = new Map([
   [ 'lastEventSeq', undefined ], [ 'lastEventTimestamp', undefined ], [ 'accountId', undefined ],
 ])
@@ -1080,10 +1081,10 @@ class PuppetService extends PUPPET.Puppet {
     })
   }
 
-  /** A fresh WorkEasy login QR ends only the cached local session, never the remote account. */
-  private workEasyScanLogout (payload: string): StreamLogout | undefined {
+  /** A fresh Work login QR ends only the cached local session, never the remote account. */
+  private workScanLogout (payload: string): StreamLogout | undefined {
     const token = envVars.WECHATY_PUPPET_SERVICE_TOKEN(this.options.token)
-    if (!token.startsWith('puppet_workeasy_') || !this.isLoggedIn) { return undefined }
+    if (!WORK_LOGIN_SCAN_TOKEN.test(token) || !this.isLoggedIn) { return undefined }
     const scan = parseEventObject(payload)
     if (scan?.['type'] !== PUPPET.types.ScanType.Login || scan['status'] !== PUPPET.types.ScanStatus.Waiting
       || typeof scan['qrcode'] !== 'string' || !scan['qrcode'].trim()) { return undefined }
@@ -1099,10 +1100,10 @@ class PuppetService extends PUPPET.Puppet {
         : created > now ? 'future creation time'
           : expires <= now ? 'expired QR' : undefined
     if (reason) {
-      this.log.verbose('PuppetService', 'WorkEasy login SCAN kept local session: %s', reason)
+      this.log.verbose('PuppetService', 'Work login SCAN kept local session: %s', reason)
       return undefined
     }
-    this.log.info('PuppetService', 'WorkEasy login SCAN accepted as local logout boundary: account=%s status=%s created=%s lastLogin=%s',
+    this.log.info('PuppetService', 'Work login SCAN accepted as local logout boundary: account=%s status=%s created=%s lastLogin=%s',
       this.currentUserId, scan['status'], created, this.lastLoginTimestamp)
     return { contactId: this.currentUserId, reason: '账号需要重新扫码登录' }
   }
@@ -1119,7 +1120,7 @@ class PuppetService extends PUPPET.Puppet {
         if (client !== this._grpcManager || this.eventsBlocked || this.restartRequested) { return }
         this.touchRecoveryStream()
         const type = event.getType()
-        const scanLogout = type === grpcPuppet.EventType.EVENT_TYPE_SCAN ? this.workEasyScanLogout(event.getPayload()) : undefined
+        const scanLogout = type === grpcPuppet.EventType.EVENT_TYPE_SCAN ? this.workScanLogout(event.getPayload()) : undefined
         const logout = type === grpcPuppet.EventType.EVENT_TYPE_LOGOUT ? parseStreamLogout(event.getPayload()) : scanLogout
         const loginArrival = this.loginArrival
         const activeAccount = logout

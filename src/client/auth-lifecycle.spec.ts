@@ -938,7 +938,7 @@ test('LOGIN B replacing A still logs in when a logout listener throws', async t 
   } finally { await bounded(service.cleanup()); sinon.restore() }
 })
 
-async function workEasyScanFixture (recoveryEnabled: boolean, tokenPrefix = 'puppet_workeasy_') {
+async function workScanFixture (recoveryEnabled: boolean, tokenPrefix = 'puppet_workeasy_') {
   const server = new grpc.Server()
   let stream!: grpc.ServerWritableStream<puppet.EventRequest, puppet.EventResponse>
   let remoteLogouts = 0
@@ -1013,140 +1013,167 @@ async function workEasyScanFixture (recoveryEnabled: boolean, tokenPrefix = 'pup
   }
 }
 
-for (const recoveryEnabled of [ false, true ]) {
-  test(`WorkEasy new login QR resets cached identity without LOGOUT, recovery=${recoveryEnabled}`, async t => {
-    const f = await workEasyScanFixture(recoveryEnabled)
-    try {
-      f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
-      await f.flush()
-      assert.deepEqual(f.events, [ 'login:A' ], 'ordinary duplicate LOGIN remains idempotent')
-      const scan = await f.freshScan()
-      f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
-      await f.flush()
-      assert.equal(f.service.isLoggedIn, false)
-      assert.deepEqual(f.events, [ 'login:A', 'logout:A', 'scan' ], 'local logout precedes SCAN')
-      assert.deepEqual(f.scanLoginStates, [ false ])
-      f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
-      await f.flush()
-      assert.equal(f.events.filter(event => event === 'logout:A').length, 1, 'repeated QR does not repeat logout')
-      f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
-      f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
-      f.send(puppet.EventType.EVENT_TYPE_READY, {})
-      await f.flush()
-      assert.equal(f.service.currentUserId, 'A')
-      assert.equal(f.events.filter(event => event === 'login:A').length, 2, 'the new scan cycle emits one new login')
-      if (recoveryEnabled) { assert.equal(f.service.recoveryState.status, 'ready') }
-      await f.verify()
-      t.pass('same-account relogin works without a server LOGOUT or a destructive RPC')
-    } finally { await f.close() }
-  })
+const workScanTokenPrefixes = [ 'puppet_workeasy_', 'puppet_workhermit_', 'puppet_workremora_', 'puppet_workmate_', 'puppet_workpro_', 'puppet_workzen_' ]
 
-  test(`WorkEasy adjacent SCAN and LOGIN preserve authentication order, recovery=${recoveryEnabled}`, async t => {
-    const f = await workEasyScanFixture(recoveryEnabled)
-    try {
-      f.send(puppet.EventType.EVENT_TYPE_SCAN, await f.freshScan())
-      f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
-      f.send(puppet.EventType.EVENT_TYPE_READY, {})
-      await f.flush()
-      assert.deepEqual(f.events, [ 'login:A', 'logout:A', 'scan', 'login:A' ])
-      assert.deepEqual(f.scanLoginStates, [ false ])
-      assert.equal(f.service.currentUserId, 'A')
-      if (recoveryEnabled) { assert.equal(f.service.recoveryState.status, 'ready') }
-      await f.verify()
-      t.pass('a following same-account LOGIN cannot supersede the required local cleanup')
-    } finally { await f.close() }
-  })
-
-  test(`WorkEasy old QR cannot log out a completed relogin, recovery=${recoveryEnabled}`, async t => {
-    const f = await workEasyScanFixture(recoveryEnabled)
-    try {
-      const scan = await f.freshScan()
-      f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
-      await f.flush()
-      f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
-      f.send(puppet.EventType.EVENT_TYPE_READY, {})
-      await f.flush()
-      const before = f.events.slice()
-      f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
-      await f.flush()
-      assert.equal(f.service.currentUserId, 'A')
-      assert.deepEqual(f.events, [ ...before, 'scan' ], 'the stale QR is forwarded without another logout')
-      assert.deepEqual(f.scanLoginStates, [ false, true ])
-      await f.verify()
-      t.pass('a delayed QR cannot clear the newer local identity')
-    } finally { await f.close() }
-  })
-
-  test(`WorkEasy old QR cannot fence a LOGIN already received, recovery=${recoveryEnabled}`, async t => {
-    const f = await workEasyScanFixture(recoveryEnabled)
-    try {
-      const scan = await f.freshScan()
-      await until((): boolean => Date.now() > scan.createTimestamp!, 'LOGIN newer than QR')
-      f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
-      f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
-      await f.flush()
-      assert.equal(f.service.currentUserId, 'A')
-      assert.deepEqual(f.events, [ 'login:A', 'scan' ])
-      assert.deepEqual(f.scanLoginStates, [ true ])
-      await f.verify()
-      t.pass('a duplicate LOGIN confirms the live session before an older QR arrives')
-    } finally { await f.close() }
-  })
-
-  test(`WorkEasy expired new QR preserves the logged-in session, recovery=${recoveryEnabled}`, async t => {
-    const f = await workEasyScanFixture(recoveryEnabled)
-    try {
-      const scan = await f.freshScan()
-      scan.expireTimestamp = scan.createTimestamp! + 1
-      await until((): boolean => Date.now() > scan.expireTimestamp!, 'QR expiry')
-      f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
-      await f.flush()
-      assert.equal(f.service.currentUserId, 'A')
-      assert.deepEqual(f.events, [ 'login:A', 'scan' ])
-      assert.deepEqual(f.scanLoginStates, [ true ])
-      await f.verify()
-      t.pass('expiry is checked even when QR creation is newer than the login')
-    } finally { await f.close() }
-  })
-
-  test(`WorkEasy non-login or invalid QR preserves the local session, recovery=${recoveryEnabled}`, async t => {
-    const f = await workEasyScanFixture(recoveryEnabled)
-    try {
-      const scan = await f.freshScan()
-      const future = Date.now() + 600_000
-      const variants: [string, Record<string, unknown>][] = [
-        [ 'verification', { type: PUPPET.types.ScanType.Verify } ],
-        [ 'idle', { status: PUPPET.types.ScanStatus.Idle } ],
-        [ 'scanned', { status: PUPPET.types.ScanStatus.Scanned } ],
-        [ 'confirmed', { status: PUPPET.types.ScanStatus.Confirmed } ],
-        [ 'blank QR', { qrcode: ' ' } ],
-        [ 'missing creation', { createTimestamp: undefined } ],
-        [ 'missing expiry', { expireTimestamp: undefined } ],
-        [ 'invalid creation', { createTimestamp: 'not a timestamp' } ],
-        [ 'invalid expiry order', { expireTimestamp: scan.createTimestamp! - 1 } ],
-        [ 'future creation', { createTimestamp: future, expireTimestamp: future + 600_000 } ],
-      ]
-      for (const [ label, change ] of variants) {
-        f.send(puppet.EventType.EVENT_TYPE_SCAN, { ...scan, ...change })
+for (const tokenPrefix of workScanTokenPrefixes) {
+  for (const recoveryEnabled of [ false, true ]) {
+    test(`Work ${tokenPrefix} new login QR resets cached identity without LOGOUT, recovery=${recoveryEnabled}`, async t => {
+      const f = await workScanFixture(recoveryEnabled, tokenPrefix)
+      try {
+        f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
         await f.flush()
-        assert.equal(f.service.currentUserId, 'A', label)
-        assert.equal(f.events.filter(event => event === 'logout:A').length, 0, label)
-      }
-      await f.verify()
-      t.pass('verification, other scan states and invalid QR metadata do not end a session')
-    } finally { await f.close() }
-  })
+        assert.deepEqual(f.events, [ 'login:A' ], 'ordinary duplicate LOGIN remains idempotent')
+        const scan = await f.freshScan()
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
+        await f.flush()
+        assert.equal(f.service.isLoggedIn, false)
+        assert.deepEqual(f.events, [ 'login:A', 'logout:A', 'scan' ], 'local logout precedes SCAN')
+        assert.deepEqual(f.scanLoginStates, [ false ])
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
+        await f.flush()
+        assert.equal(f.events.filter(event => event === 'logout:A').length, 1, 'repeated QR does not repeat logout')
+        f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+        f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+        f.send(puppet.EventType.EVENT_TYPE_READY, {})
+        await f.flush()
+        assert.equal(f.service.currentUserId, 'A')
+        assert.equal(f.events.filter(event => event === 'login:A').length, 2, 'the new scan cycle emits one new login')
+        if (recoveryEnabled) { assert.equal(f.service.recoveryState.status, 'ready') }
+        await f.verify()
+        t.pass('same-account relogin works without a server LOGOUT or a destructive RPC')
+      } finally { await f.close() }
+    })
 
-  test(`non-WorkEasy login QR preserves existing behavior, recovery=${recoveryEnabled}`, async t => {
-    const f = await workEasyScanFixture(recoveryEnabled, 'puppet_workhermit_')
-    try {
-      f.send(puppet.EventType.EVENT_TYPE_SCAN, await f.freshScan())
-      await f.flush()
-      assert.equal(f.service.currentUserId, 'A')
-      assert.deepEqual(f.events, [ 'login:A', 'scan' ])
-      assert.deepEqual(f.scanLoginStates, [ true ])
-      await f.verify()
-      t.pass('the new local logout is limited to WorkEasy')
-    } finally { await f.close() }
-  })
+    test(`Work ${tokenPrefix} adjacent SCAN and LOGIN preserve authentication order, recovery=${recoveryEnabled}`, async t => {
+      const f = await workScanFixture(recoveryEnabled, tokenPrefix)
+      try {
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, await f.freshScan())
+        f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+        f.send(puppet.EventType.EVENT_TYPE_READY, {})
+        await f.flush()
+        assert.deepEqual(f.events, [ 'login:A', 'logout:A', 'scan', 'login:A' ])
+        assert.deepEqual(f.scanLoginStates, [ false ])
+        assert.equal(f.service.currentUserId, 'A')
+        if (recoveryEnabled) { assert.equal(f.service.recoveryState.status, 'ready') }
+        await f.verify()
+        t.pass('a following same-account LOGIN cannot supersede the required local cleanup')
+      } finally { await f.close() }
+    })
+
+    test(`Work ${tokenPrefix} old QR cannot log out a completed relogin, recovery=${recoveryEnabled}`, async t => {
+      const f = await workScanFixture(recoveryEnabled, tokenPrefix)
+      try {
+        const scan = await f.freshScan()
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
+        await f.flush()
+        f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+        f.send(puppet.EventType.EVENT_TYPE_READY, {})
+        await f.flush()
+        const before = f.events.slice()
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
+        await f.flush()
+        assert.equal(f.service.currentUserId, 'A')
+        assert.deepEqual(f.events, [ ...before, 'scan' ], 'the stale QR is forwarded without another logout')
+        assert.deepEqual(f.scanLoginStates, [ false, true ])
+        await f.verify()
+        t.pass('a delayed QR cannot clear the newer local identity')
+      } finally { await f.close() }
+    })
+
+    test(`Work ${tokenPrefix} old QR cannot fence a LOGIN already received, recovery=${recoveryEnabled}`, async t => {
+      const f = await workScanFixture(recoveryEnabled, tokenPrefix)
+      try {
+        const scan = await f.freshScan()
+        await until((): boolean => Date.now() > scan.createTimestamp!, 'LOGIN newer than QR')
+        f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
+        await f.flush()
+        assert.equal(f.service.currentUserId, 'A')
+        assert.deepEqual(f.events, [ 'login:A', 'scan' ])
+        assert.deepEqual(f.scanLoginStates, [ true ])
+        await f.verify()
+        t.pass('a duplicate LOGIN confirms the live session before an older QR arrives')
+      } finally { await f.close() }
+    })
+
+    test(`Work ${tokenPrefix} expired new QR preserves the logged-in session, recovery=${recoveryEnabled}`, async t => {
+      const f = await workScanFixture(recoveryEnabled, tokenPrefix)
+      try {
+        const scan = await f.freshScan()
+        scan.expireTimestamp = scan.createTimestamp! + 1
+        await until((): boolean => Date.now() > scan.expireTimestamp!, 'QR expiry')
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
+        await f.flush()
+        assert.equal(f.service.currentUserId, 'A')
+        assert.deepEqual(f.events, [ 'login:A', 'scan' ])
+        assert.deepEqual(f.scanLoginStates, [ true ])
+        await f.verify()
+        t.pass('expiry is checked even when QR creation is newer than the login')
+      } finally { await f.close() }
+    })
+
+    test(`Work ${tokenPrefix} non-login or invalid QR preserves the local session, recovery=${recoveryEnabled}`, async t => {
+      const f = await workScanFixture(recoveryEnabled, tokenPrefix)
+      try {
+        const scan = await f.freshScan()
+        const future = Date.now() + 600_000
+        const variants: [string, Record<string, unknown>][] = [
+          [ 'verification', { type: PUPPET.types.ScanType.Verify } ],
+          [ 'idle', { status: PUPPET.types.ScanStatus.Idle } ],
+          [ 'scanned', { status: PUPPET.types.ScanStatus.Scanned } ],
+          [ 'confirmed', { status: PUPPET.types.ScanStatus.Confirmed } ],
+          [ 'blank QR', { qrcode: ' ' } ],
+          [ 'missing QR', { qrcode: undefined } ],
+          [ 'missing creation', { createTimestamp: undefined } ],
+          [ 'missing expiry', { expireTimestamp: undefined } ],
+          [ 'invalid creation', { createTimestamp: 'not a timestamp' } ],
+          [ 'invalid expiry', { expireTimestamp: 'not a timestamp' } ],
+          [ 'invalid expiry order', { expireTimestamp: scan.createTimestamp! - 1 } ],
+          [ 'future creation', { createTimestamp: future, expireTimestamp: future + 600_000 } ],
+        ]
+        for (const [ label, change ] of variants) {
+          f.send(puppet.EventType.EVENT_TYPE_SCAN, { ...scan, ...change })
+          await f.flush()
+          assert.equal(f.service.currentUserId, 'A', label)
+          assert.equal(f.events.filter(event => event === 'logout:A').length, 0, label)
+        }
+        await f.verify()
+        t.pass('verification, other scan states and invalid QR metadata do not end a session')
+      } finally { await f.close() }
+    })
+
+    test(`Work ${tokenPrefix} real LOGOUT retains its reason before the new QR, recovery=${recoveryEnabled}`, async t => {
+      const f = await workScanFixture(recoveryEnabled, tokenPrefix)
+      const reasons: unknown[] = []
+      f.service.on('logout', ({ data }): void => { reasons.push(data) })
+      try {
+        f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'actual remote reason' })
+        await f.flush()
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, await f.freshScan())
+        f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+        await f.flush()
+        assert.deepEqual(reasons, [ 'actual remote reason' ])
+        assert.deepEqual(f.events, [ 'login:A', 'logout:A', 'scan', 'login:A' ])
+        await f.verify()
+        t.pass('a real logout remains a business event and needs no synthetic duplicate')
+      } finally { await f.close() }
+    })
+  }
+}
+
+for (const tokenPrefix of [ 'puppet_workmock_', 'puppet_mockwecom_', 'puppet_workunknown_', 'puppet_workeasyx_', 'puppet_emailbunny_' ]) {
+  for (const recoveryEnabled of [ false, true ]) {
+    test(`excluded ${tokenPrefix} login QR preserves existing behavior, recovery=${recoveryEnabled}`, async t => {
+      const f = await workScanFixture(recoveryEnabled, tokenPrefix)
+      try {
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, await f.freshScan())
+        await f.flush()
+        assert.equal(f.service.currentUserId, 'A')
+        assert.deepEqual(f.events, [ 'login:A', 'scan' ])
+        assert.deepEqual(f.scanLoginStates, [ true ])
+        await f.verify()
+        t.pass('only the six exact Work prefixes participate in local scan cleanup')
+      } finally { await f.close() }
+    })
+  }
 }
