@@ -16,21 +16,33 @@ import { PuppetServer } from '../mod.js'
 
 let batchRoomFallbackTestId = 0
 
+interface BatchRoomFallbackTestOptions {
+  batchError?: Error
+  cachedRooms?: Record<string, { id: string }>
+}
+
+function createGrpcError (message: string, code: number): Error & { code: number } {
+  return Object.assign(new Error(message), { code })
+}
+
 function createBatchRoomFallbackPuppet (
   roomRawPayload: (roomId: string) => Promise<{ id: string }>,
+  options: BatchRoomFallbackTestOptions = {},
 ): PuppetService {
   const puppet = new PuppetService({
     token: `batch-room-fallback-test-${batchRoomFallbackTestId++}`,
   })
+  const cachedRooms = options.cachedRooms ?? {}
+  const batchError = options.batchError ?? new Error('batch room payload unavailable')
 
   ;(puppet as any)._payloadStore.room = {
-    get: async () => undefined,
+    get: async (roomId: string) => cachedRooms[roomId],
     set: async () => undefined,
   }
   ;(puppet as any)._grpcManager = {
     client: {
       batchRoomPayload: (_request: unknown, callback: (error: Error) => void) => {
-        callback(new Error('batch room payload unavailable'))
+        callback(batchError)
       },
     },
   }
@@ -74,6 +86,134 @@ test('batchRoomRawPayload still rejects when every per-room fallback fails', asy
     puppet.batchRoomRawPayload([ '10006', '10007' ]),
     /batch room payload unavailable/,
     'does not turn a total upstream failure into an empty successful result',
+  )
+})
+
+test('batchRoomRawPayload returns cached rooms when UNIMPLEMENTED fallback only hits invalid roomId', async t => {
+  const puppet = createBatchRoomFallbackPuppet(
+    async roomId => {
+      throw createGrpcError(`13 INTERNAL: invalid roomId: ${roomId}`, 13)
+    },
+    {
+      batchError: createGrpcError(
+        '12 UNIMPLEMENTED: The server does not implement the method /wechaty.Puppet/BatchRoomPayload',
+        12,
+      ),
+      cachedRooms: {
+        'room-cached-1': { id: 'room-cached-1' },
+        'room-cached-2': { id: 'room-cached-2' },
+      },
+    },
+  )
+
+  const result = await puppet.batchRoomRawPayload([
+    'room-cached-1',
+    'room-cached-2',
+    '35696310451880734',
+  ])
+
+  t.same(
+    Array.from(result.keys()),
+    [ 'room-cached-1', 'room-cached-2' ],
+    'keeps cached valid rooms and omits only the invalid room',
+  )
+  t.equal(
+    (puppet.roomRawPayload as any).callCount,
+    1,
+    'only falls back for uncached rooms',
+  )
+})
+
+test('batchRoomRawPayload returns empty map when UNIMPLEMENTED fallback chunk only contains missing rooms', async t => {
+  const puppet = createBatchRoomFallbackPuppet(
+    async roomId => {
+      if (roomId === '10006') {
+        throw createGrpcError('13 INTERNAL: invalid roomId: 10006', 13)
+      }
+      throw createGrpcError(`5 NOT_FOUND: room ${roomId} does not exist`, 5)
+    },
+    {
+      batchError: createGrpcError(
+        '12 UNIMPLEMENTED: The server does not implement the method /wechaty.Puppet/BatchRoomPayload',
+        12,
+      ),
+    },
+  )
+
+  const result = await puppet.batchRoomRawPayload([ '10006', '10007' ])
+
+  t.equal(result.size, 0, 'omits all missing rooms instead of rethrowing UNIMPLEMENTED')
+  t.equal((puppet.roomRawPayload as any).callCount, 2, 'attempts per-room fallback for every uncached room')
+})
+
+test('batchRoomRawPayload still rejects on upstream UNAVAILABLE during UNIMPLEMENTED fallback even with cached rooms', async t => {
+  const puppet = createBatchRoomFallbackPuppet(
+    async () => {
+      throw createGrpcError('14 UNAVAILABLE: upstream transport closed', 14)
+    },
+    {
+      batchError: createGrpcError(
+        '12 UNIMPLEMENTED: The server does not implement the method /wechaty.Puppet/BatchRoomPayload',
+        12,
+      ),
+      cachedRooms: {
+        'room-cached-1': { id: 'room-cached-1' },
+      },
+    },
+  )
+
+  await t.rejects(
+    puppet.batchRoomRawPayload([ 'room-cached-1', 'room-uncached-1' ]),
+    /14 UNAVAILABLE: upstream transport closed/,
+    'does not swallow upstream unavailability when some rooms hit cache',
+  )
+})
+
+test('batchRoomRawPayload still rejects when batchRoomPayload fails with UNAVAILABLE even with cached rooms', async t => {
+  const puppet = createBatchRoomFallbackPuppet(
+    async roomId => {
+      throw createGrpcError(`13 INTERNAL: invalid roomId: ${roomId}`, 13)
+    },
+    {
+      batchError: createGrpcError('14 UNAVAILABLE: upstream transport closed', 14),
+      cachedRooms: {
+        'room-cached-1': { id: 'room-cached-1' },
+      },
+    },
+  )
+
+  await t.rejects(
+    puppet.batchRoomRawPayload([ 'room-cached-1', '10006' ]),
+    /14 UNAVAILABLE: upstream transport closed/,
+    'preserves batch upstream error when batch failure is not UNIMPLEMENTED',
+  )
+})
+
+test('batchRoomRawPayload rejects immediately on transport UNAVAILABLE even after partial fallback success', async t => {
+  const puppet = createBatchRoomFallbackPuppet(
+    async roomId => {
+      if (roomId === 'room-ok') {
+        return { id: roomId }
+      }
+      throw createGrpcError('14 UNAVAILABLE: upstream transport closed', 14)
+    },
+    {
+      batchError: createGrpcError(
+        '12 UNIMPLEMENTED: The server does not implement the method /wechaty.Puppet/BatchRoomPayload',
+        12,
+      ),
+    },
+  )
+
+  await t.rejects(
+    puppet.batchRoomRawPayload([ 'room-ok', 'room-down', 'room-after' ]),
+    /14 UNAVAILABLE: upstream transport closed/,
+    'does not swallow transport unavailability after partial per-room fallback success',
+  )
+  t.equal(
+    (puppet.roomRawPayload as any).callCount,
+    2,
+    'stops per-room fallback loop once upstream transport becomes unavailable',
   )
 })
 
