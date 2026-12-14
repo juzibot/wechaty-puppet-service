@@ -116,7 +116,8 @@ interface ScanCorrection {
 // Wechaty projects only contactId/data for logout, and projects SCAN separately.
 // Carry trusted origin through its async listener chain, never through wire strings.
 type ScanCorrectionContext =
-  | { readonly kind: 'correction' | 'supplement', readonly contactId: string }
+  | { readonly kind: 'correction', readonly contactId: string }
+  | { readonly kind: 'supplement', readonly contactId: string, readonly scanCreatedAt: number }
   | { readonly kind: 'scan', readonly matches: (qr: string, created: number) => boolean }
 
 const scanCallbacks = new AsyncLocalStorage<{ owner: symbol, context: ScanCorrectionContext }>()
@@ -1159,14 +1160,15 @@ class PuppetService extends PUPPET.Puppet {
     return { contactId: account, reason: '账号需要重新扫码登录', boundary }
   }
 
-  private emitLoginScan (scan: PUPPET.payloads.EventScan, boundary?: ScanCorrection): void {
+  private emitLoginScan (scan: PUPPET.payloads.EventScan, boundary?: ScanCorrection, allowOrdinary = true): void {
     // A snapshot on the next stream can repeat exactly this QR. Never extend its
     // expiry or transfer proof to another QR, login, manager or stopped instance.
     if (!boundary || scan.type !== PUPPET.types.ScanType.Login || scan.status !== PUPPET.types.ScanStatus.Waiting
       || scan.qrcode !== boundary.qrcode || scan.createTimestamp !== boundary.created || scan.expireTimestamp !== boundary.expires) {
-      this.emit('scan', scan)
+      if (allowOrdinary) { this.emit('scan', scan) }
       return
     }
+    if (Date.now() >= boundary.expires) { return }
     const matches = (qr: string, created: number): boolean =>
       this.arrivedAccount?.correction === boundary && this.arrivedAccount.epoch === this.eventEpoch
       && Date.now() < boundary.expires && qr === boundary.qrcode && created === boundary.created
@@ -1190,6 +1192,7 @@ class PuppetService extends PUPPET.Puppet {
         const loginArrival = this.loginArrival
         const received = this.arrivedAccount?.epoch === this.eventEpoch ? this.arrivedAccount : undefined
         const correction = received?.correction
+        const scanReplay = type === grpcPuppet.EventType.EVENT_TYPE_SCAN ? correction : undefined
         const activeAccount = logout
           ? received?.contactId ?? correction?.contactId ?? (this.isLoggedIn ? this.currentUserId : this.recovery.account)
           : undefined
@@ -1265,7 +1268,7 @@ class PuppetService extends PUPPET.Puppet {
             return undefined
           }
           try {
-            await this.recovery.runEvent(rpcCurrent, async (): Promise<void> => this.onGrpcStreamEvent(event, epoch, session, current, logout, eventLogin))
+            await this.recovery.runEvent(rpcCurrent, async (): Promise<void> => this.onGrpcStreamEvent(event, epoch, session, current, logout, eventLogin, scanReplay))
           } catch (error) {
             if (!this.ownsEventWorker(client, epoch)) {
               this.log.error('PuppetService', 'superseded event worker failed: %s', error)
@@ -1480,6 +1483,7 @@ class PuppetService extends PUPPET.Puppet {
     current = (): boolean => this.isEventEpochCurrent(epoch),
     logout?: StreamLogout,
     loginArrival?: LoginArrival,
+    scanReplay?: ScanCorrection,
   ): Promise<void> {
     if (!this.isEventEpochCurrent(epoch)) { return }
 
@@ -1534,7 +1538,7 @@ class PuppetService extends PUPPET.Puppet {
             await correction.cleanup
             if (current() && correction.cleanup && !correction.reported && !this.isLoggedIn) {
               correction.reported = true
-              const context = { kind: 'supplement', contactId: correction.contactId } as const
+              const context = { kind: 'supplement', contactId: correction.contactId, scanCreatedAt: correction.created } as const
               scanCallbacks.run({ owner: this.scanCallbackOwner, context }, () =>
                 this.emit('logout', { contactId: correction.contactId, data: notification.reason ?? 'logout()' }))
             }
@@ -1639,12 +1643,16 @@ class PuppetService extends PUPPET.Puppet {
         const scan = JSON.parse(payload) as PUPPET.payloads.EventScan
         const boundary = logout?.boundary
         if (!boundary) {
-          const replay = this.arrivedAccount?.correction
-          if (replay?.cleanup) {
-            await replay.cleanup
-            if (!current()) { return }
+          if (!scanReplay?.cleanup) {
+            this.emit('scan', scan)
+            break
           }
-          this.emitLoginScan(scan, replay?.cleanup ? replay : undefined)
+          const manager = this._grpcManager
+          await scanReplay.cleanup
+          if (!manager || !this.ownsEventWorker(manager, epoch) || this.arrivedAccount?.correction !== scanReplay) { return }
+          // A following server LOGOUT can end the request session during replay.
+          // Only the original, unexpired QR may cross that fence. rpcCurrent stays revoked.
+          this.emitLoginScan(scan, scanReplay, current())
           break
         }
         // If LOGIN B was fenced before its worker ran, A still needs its replacement logout.

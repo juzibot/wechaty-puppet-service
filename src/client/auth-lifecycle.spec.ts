@@ -1046,10 +1046,26 @@ for (const tokenPrefix of workScanTokenPrefixes) {
       f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
       await bounded(interrupted.promise)
       await f.reconnect(false)
-      f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'server' })
-      f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'duplicate' })
+      assert.deepEqual(f.scanLoginStates, [], 'the old stream did not get to emit SCAN')
+      const manager = f.service.grpcManager
+      const proofs: boolean[] = []
+      const owners: boolean[] = []
+      f.service.on('scan', (): void => {
+        const context = f.service.getScanCorrectionContext()
+        proofs.push(context?.kind === 'scan' && context.matches(scan.qrcode!, scan.createTimestamp!))
+        const recovery = (f.service as unknown as { recovery: { captureEventCurrent(): () => boolean } }).recovery
+        owners.push(recovery.captureEventCurrent()())
+      })
+      // Deliver in the same turn. LOGOUT ends request admission before the SCAN worker runs.
+      manager.emit('data', response(puppet.EventType.EVENT_TYPE_SCAN, { ...scan, qrcode: 'unrelated' }))
+      manager.emit('data', response(puppet.EventType.EVENT_TYPE_SCAN, scan))
+      manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'server' }))
+      manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'duplicate' }))
       await f.flush()
       assert.deepEqual(reasons, [ '账号需要重新扫码登录', 'server' ])
+      assert.deepEqual(proofs, [ true ], 'only the matching waiting QR survives the request fence')
+      assert.deepEqual(owners, [ false ], 'the SCAN callback cannot make requests on the ended session')
+      assert.deepEqual(f.events, [ 'login:A', 'logout:A', 'scan', 'logout:A' ])
       assert.equal(f.service.isLoggedIn, false)
       assert.equal(f.service.recoveryState.status, 'offline')
       f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
