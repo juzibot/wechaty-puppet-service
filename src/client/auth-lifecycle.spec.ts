@@ -10,6 +10,9 @@ import { PuppetService } from './puppet-service.js'
 
 class AuthService extends PuppetService {
 
+  // Exercise actual stream replacement without sleeping a production backoff per case.
+  protected override readonly recoveryReconnectDelayMs = 10
+
   attach (manager: GrpcManager): void { this._grpcManager = manager; this.bridgeGrpcEventStream(manager) }
   get store () { return this._payloadStore }
   async cleanup (): Promise<void> { await this.onStop(); await this._payloadStore.destroy() }
@@ -1083,7 +1086,7 @@ for (const tokenPrefix of workScanTokenPrefixes) {
     })
   }
 
-  test(`Work ${tokenPrefix} queued QR and confirmation precede same-account LOGIN without inheriting proof`, async t => {
+  test(`Work ${tokenPrefix} queued QR and confirmation hand off evidence but cannot log out the following LOGIN`, async t => {
     const f = await workScanFixture(true, tokenPrefix)
     const interrupted = deferred()
     f.service.once('logout', (): void => {
@@ -1096,10 +1099,13 @@ for (const tokenPrefix of workScanTokenPrefixes) {
       await bounded(interrupted.promise)
       await f.reconnect(false)
       const statuses: number[] = []
-      const origins: unknown[] = []
+      const evidence: Array<(qr: string, created: number) => boolean> = []
+      const requests: Promise<string>[] = []
       f.service.on('scan', ({ status }): void => {
         statuses.push(status)
-        origins.push(f.service.getScanCorrectionContext())
+        const context = f.service.getScanCorrectionContext()
+        if (context?.kind === 'scan') { evidence.push(context.matchesHandoff) }
+        requests.push(f.service.logout('old scan listener').then(() => 'submitted', (error: Error) => error.message))
       })
       const manager = f.service.grpcManager
       manager.emit('data', response(puppet.EventType.EVENT_TYPE_SCAN, scan))
@@ -1110,7 +1116,19 @@ for (const tokenPrefix of workScanTokenPrefixes) {
       await f.flush()
       assert.deepEqual(f.events, [ 'login:A', 'logout:A', 'scan', 'scan', 'login:A' ])
       assert.deepEqual(statuses, [ PUPPET.types.ScanStatus.Waiting, PUPPET.types.ScanStatus.Confirmed ])
-      assert.deepEqual(origins, [ undefined, undefined ])
+      assert.deepEqual(await Promise.all(requests), [ 'Superseded logout request', 'Superseded logout request' ])
+      assert.equal(f.service.currentUserId, 'A')
+      assert.equal(evidence.length, 2)
+      for (const matches of evidence) {
+        assert.equal(matches(scan.qrcode!, scan.createTimestamp!), true)
+        assert.equal(matches('another', scan.createTimestamp!), false)
+        assert.equal(matches(scan.qrcode!, scan.createTimestamp! - 1), false)
+      }
+      manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' }))
+      await f.flush()
+      for (const matches of evidence) {
+        assert.equal(matches(scan.qrcode!, scan.createTimestamp!), false, 'proof must not cross a second login')
+      }
       await f.verify()
       t.pass('preserve the evidence of scanning before applying the next login')
     } finally { await f.close() }

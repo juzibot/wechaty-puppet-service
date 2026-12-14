@@ -104,12 +104,20 @@ const CLEAR_EVENT_METADATA: ReadonlyMap<string, undefined> = new Map([
   [ 'lastEventSeq', undefined ], [ 'lastEventTimestamp', undefined ], [ 'accountId', undefined ],
 ])
 
+interface LoginArrival {
+  readonly generation: number
+  readonly contactId: string
+  readonly timestamp: number
+  applied?: boolean
+}
+
 interface ScanCorrection {
   readonly contactId: string
   readonly qrcode: string
   readonly created: number
   readonly expires: number
   cleanup?: Promise<void>
+  handoff?: LoginArrival
   reported?: boolean
 }
 
@@ -123,7 +131,11 @@ type ScanCorrectionContext =
     readonly scanCreatedAt: number,
     readonly matchesScan: (qr: string) => boolean,
   }
-  | { readonly kind: 'scan', readonly matches: (qr: string, created: number) => boolean }
+  | {
+    readonly kind: 'scan',
+    readonly matches: (qr: string, created: number) => boolean,
+    readonly matchesHandoff: (qr: string, created: number) => boolean,
+  }
 
 const scanCallbacks = new AsyncLocalStorage<{ owner: symbol, context: ScanCorrectionContext }>()
 
@@ -156,12 +168,6 @@ function parseStreamLogout (payload: string): StreamLogout | undefined {
 
 interface ListenerDrain {
   readonly pending: Set<Promise<void>>
-}
-interface LoginArrival {
-  readonly generation: number
-  readonly contactId: string
-  readonly timestamp: number
-  applied?: boolean
 }
 /** The transport and session a public logout was captured in; it may act only while all of it holds. */
 interface LogoutFence {
@@ -239,6 +245,7 @@ class PuppetService extends PUPPET.Puppet {
 
   private timeoutMilliseconds: number
   private readonly recovery: RecoveryGate
+  protected readonly recoveryReconnectDelayMs: number = 1000
   private recoveryTimer?: NodeJS.Timeout
   private inactivityTimer?: NodeJS.Timeout
   private ordinaryStreamResetTimer?: NodeJS.Timeout
@@ -1009,6 +1016,9 @@ class PuppetService extends PUPPET.Puppet {
       // account opens as a live session.
       if (replaying) { this.recovery.begin(contactId) }
     }
+    // The next LOGIN may consume earlier scan evidence, but it never restores
+    // the old session or its request permissions. A second LOGIN replaces this receipt.
+    if (seen?.correction?.contactId === contactId) { seen.correction.handoff = this.loginArrival }
     this.arrivedAccount = { epoch: this.eventEpoch, contactId }
   }
 
@@ -1170,22 +1180,32 @@ class PuppetService extends PUPPET.Puppet {
     // expiry or transfer proof to another QR, login, manager or stopped instance.
     // Remora can omit type on a snapshot. Infer it only for the exact QR
     // accepted earlier with an explicit Login type, never for a fresh SCAN.
-    if ((scan.type !== undefined && scan.type !== PUPPET.types.ScanType.Login) || scan.status !== PUPPET.types.ScanStatus.Waiting
+    const waiting = scan.status === PUPPET.types.ScanStatus.Waiting
+    const confirmed = scan.status === PUPPET.types.ScanStatus.Confirmed
+    if ((!waiting && !confirmed) || (scan.type !== PUPPET.types.ScanType.Login && !(waiting && scan.type === undefined))
       || scan.qrcode !== boundary.qrcode || scan.createTimestamp !== boundary.created || scan.expireTimestamp !== boundary.expires) {
       if (allowOrdinary) { this.emit('scan', scan) }
       return
     }
-    if (Date.now() >= boundary.expires) { return }
+    if (Date.now() >= boundary.expires || (!allowOrdinary && !waiting)) { return }
     scan.type = PUPPET.types.ScanType.Login
-    if (this.arrivedAccount?.correction !== boundary) {
-      // A queued LOGIN revokes proof, not the earlier scan in this same session.
+    const epoch = this.eventEpoch
+    const exact = (qr: string, created: number): boolean =>
+      Date.now() < boundary.expires && qr === boundary.qrcode && created === boundary.created
+    const matches = (qr: string, created: number): boolean =>
+      waiting && this.arrivedAccount?.correction === boundary && this.arrivedAccount.epoch === this.eventEpoch && exact(qr, created)
+    // Evidence for the immediate same-account login is observation-only. A slow
+    // consumer may still be validating this QR when the LOGIN worker finishes.
+    const matchesHandoff = (qr: string, created: number): boolean =>
+      allowOrdinary && this.isEventEpochCurrent(epoch) && !!boundary.handoff && this.loginArrival === boundary.handoff
+      && boundary.handoff.generation === this.loginGeneration && this.arrivedAccount?.contactId === boundary.contactId
+      && exact(qr, created)
+    if (this.arrivedAccount?.correction !== boundary && !matchesHandoff(boundary.qrcode, boundary.created)) {
       if (allowOrdinary) { this.emit('scan', scan) }
       return
     }
-    const matches = (qr: string, created: number): boolean =>
-      this.arrivedAccount?.correction === boundary && this.arrivedAccount.epoch === this.eventEpoch
-      && Date.now() < boundary.expires && qr === boundary.qrcode && created === boundary.created
-    scanCallbacks.run({ owner: this.scanCallbackOwner, context: { kind: 'scan', matches } }, () => this.emit('scan', scan))
+    const context = { kind: 'scan', matches, matchesHandoff } as const
+    scanCallbacks.run({ owner: this.scanCallbackOwner, context }, () => this.emit('scan', scan))
   }
 
   protected bridgeGrpcEventStream (client: GrpcManager): void {
@@ -1260,7 +1280,8 @@ class PuppetService extends PUPPET.Puppet {
           || this.loginArrival === loginArrival
           || (!logout.supplement && logoutAccount !== undefined && this.loginArrival?.contactId !== logoutAccount))
         // Listeners can issue explicit requests, but they must not inherit a newer login's authority.
-        const rpcCurrent = (): boolean => ownsSession() && !logout?.supplement && (!logout || this.loginArrival === loginArrival)
+        const loginBound = !!logout || type === grpcPuppet.EventType.EVENT_TYPE_SCAN
+        const rpcCurrent = (): boolean => ownsSession() && !logout?.supplement && (!loginBound || this.loginArrival === loginArrival)
         // Session boundaries are applied on arrival only. A LOGOUT or LOGIN worker therefore never
         // fences again, and an event received in a session that has since ended (e.g. a duplicate
         // LOGIN queued before a LOGOUT) is discarded instead of reopening the ended session. In a
@@ -5358,7 +5379,7 @@ class PuppetService extends PUPPET.Puppet {
         this.log.warn('PuppetService', 'recovery connection failed: %s', error)
         if (epoch === this.eventEpoch) { this.requestRecovery(manager) }
       })
-    }, 1000)
+    }, this.recoveryReconnectDelayMs)
   }
 
   private async connectRecoveryStream (manager: GrpcManager, epoch: number): Promise<void> {
