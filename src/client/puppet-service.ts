@@ -117,7 +117,12 @@ interface ScanCorrection {
 // Carry trusted origin through its async listener chain, never through wire strings.
 type ScanCorrectionContext =
   | { readonly kind: 'correction', readonly contactId: string }
-  | { readonly kind: 'supplement', readonly contactId: string, readonly scanCreatedAt: number }
+  | {
+    readonly kind: 'supplement',
+    readonly contactId: string,
+    readonly scanCreatedAt: number,
+    readonly matchesScan: (qr: string) => boolean,
+  }
   | { readonly kind: 'scan', readonly matches: (qr: string, created: number) => boolean }
 
 const scanCallbacks = new AsyncLocalStorage<{ owner: symbol, context: ScanCorrectionContext }>()
@@ -1160,15 +1165,23 @@ class PuppetService extends PUPPET.Puppet {
     return { contactId: account, reason: '账号需要重新扫码登录', boundary }
   }
 
-  private emitLoginScan (scan: PUPPET.payloads.EventScan, boundary?: ScanCorrection, allowOrdinary = true): void {
+  private emitLoginScan (scan: PUPPET.payloads.EventScan, boundary: ScanCorrection, allowOrdinary = true): void {
     // A snapshot on the next stream can repeat exactly this QR. Never extend its
     // expiry or transfer proof to another QR, login, manager or stopped instance.
-    if (!boundary || scan.type !== PUPPET.types.ScanType.Login || scan.status !== PUPPET.types.ScanStatus.Waiting
+    // Remora can omit type on a snapshot. Infer it only for the exact QR
+    // accepted earlier with an explicit Login type, never for a fresh SCAN.
+    if ((scan.type !== undefined && scan.type !== PUPPET.types.ScanType.Login) || scan.status !== PUPPET.types.ScanStatus.Waiting
       || scan.qrcode !== boundary.qrcode || scan.createTimestamp !== boundary.created || scan.expireTimestamp !== boundary.expires) {
       if (allowOrdinary) { this.emit('scan', scan) }
       return
     }
     if (Date.now() >= boundary.expires) { return }
+    scan.type = PUPPET.types.ScanType.Login
+    if (this.arrivedAccount?.correction !== boundary) {
+      // A queued LOGIN revokes proof, not the earlier scan in this same session.
+      if (allowOrdinary) { this.emit('scan', scan) }
+      return
+    }
     const matches = (qr: string, created: number): boolean =>
       this.arrivedAccount?.correction === boundary && this.arrivedAccount.epoch === this.eventEpoch
       && Date.now() < boundary.expires && qr === boundary.qrcode && created === boundary.created
@@ -1538,7 +1551,13 @@ class PuppetService extends PUPPET.Puppet {
             await correction.cleanup
             if (current() && correction.cleanup && !correction.reported && !this.isLoggedIn) {
               correction.reported = true
-              const context = { kind: 'supplement', contactId: correction.contactId, scanCreatedAt: correction.created } as const
+              const { contactId, created, qrcode } = correction
+              const context = {
+                kind: 'supplement',
+                contactId,
+                scanCreatedAt: created,
+                matchesScan: (qr: string): boolean => qr === qrcode,
+              } as const
               scanCallbacks.run({ owner: this.scanCallbackOwner, context }, () =>
                 this.emit('logout', { contactId: correction.contactId, data: notification.reason ?? 'logout()' }))
             }
@@ -1649,7 +1668,7 @@ class PuppetService extends PUPPET.Puppet {
           }
           const manager = this._grpcManager
           await scanReplay.cleanup
-          if (!manager || !this.ownsEventWorker(manager, epoch) || this.arrivedAccount?.correction !== scanReplay) { return }
+          if (!manager || !this.ownsEventWorker(manager, epoch)) { return }
           // A following server LOGOUT can end the request session during replay.
           // Only the original, unexpired QR may cross that fence. rpcCurrent stays revoked.
           this.emitLoginScan(scan, scanReplay, current())
