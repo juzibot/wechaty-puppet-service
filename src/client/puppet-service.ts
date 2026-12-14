@@ -134,6 +134,7 @@ interface ListenerDrain {
 interface LoginArrival {
   readonly contactId: string
   readonly timestamp: number
+  applied?: boolean
 }
 /** The transport and session a public logout was captured in; it may act only while all of it holds. */
 interface LogoutFence {
@@ -904,7 +905,7 @@ class PuppetService extends PUPPET.Puppet {
     return task
   }
 
-  private async acceptLogin (contactId: string, epoch: number, session: number): Promise<void> {
+  private async acceptLogin (contactId: string, epoch: number, session: number, arrival?: LoginArrival): Promise<void> {
     // A LOGOUT (or switch) that arrived meanwhile ended the session this LOGIN belongs to; it must
     // not then open the gate or log in. Checked again after every await.
     const current = (): boolean => this.isEventEpochCurrent(epoch) && (!this.recovery.enabled || this.recovery.session === session)
@@ -928,6 +929,7 @@ class PuppetService extends PUPPET.Puppet {
       // Also re-run when already logged in: a store that failed to record this account earlier
       // would otherwise make every reconnect look like an account switch.
       if (!await this.storeLoginAccount(contactId, epoch) || !current()) { return }
+      if (arrival) { arrival.applied = true }
       if (this.isLoggedIn) {
         if (this.recovery.enabled) { this.admitRecoveryLogin(contactId) }
         this.lastAuthenticatedAccount = contactId
@@ -936,7 +938,7 @@ class PuppetService extends PUPPET.Puppet {
       }
       if (this.recovery.enabled) { this.admitRecoveryLogin(contactId) }
       this.lastAuthenticatedAccount = contactId
-      this.lastLoginTimestamp = Date.now()
+      this.lastLoginTimestamp = arrival?.timestamp ?? Date.now()
       this.login(contactId)
     })
   }
@@ -1084,14 +1086,21 @@ class PuppetService extends PUPPET.Puppet {
   /** A fresh Work login QR ends only the cached local session, never the remote account. */
   private workScanLogout (payload: string): StreamLogout | undefined {
     const token = envVars.WECHATY_PUPPET_SERVICE_TOKEN(this.options.token)
-    if (!WORK_LOGIN_SCAN_TOKEN.test(token) || !this.isLoggedIn) { return undefined }
+    // Include a LOGIN received but not yet applied, never one already ended by
+    // a public logout. Null means a real LOGOUT already owns this boundary.
+    const received = this.arrivedAccount?.epoch === this.eventEpoch ? this.arrivedAccount : undefined
+    const pending = received?.contactId === this.loginArrival?.contactId && !this.loginArrival?.applied
+      ? received?.contactId : undefined
+    const account = pending ?? (received?.contactId === null || !this.isLoggedIn ? undefined : this.currentUserId)
+    if (!WORK_LOGIN_SCAN_TOKEN.test(token) || !account) { return undefined }
     const scan = parseEventObject(payload)
     if (scan?.['type'] !== PUPPET.types.ScanType.Login || scan['status'] !== PUPPET.types.ScanStatus.Waiting
       || typeof scan['qrcode'] !== 'string' || !scan['qrcode'].trim()) { return undefined }
     const created = scan['createTimestamp']
     const expires = scan['expireTimestamp']
     const now = Date.now()
-    // Include a LOGIN already received but still queued: a late QR must not fence that login.
+    // Compare with receipt time: a slow cursor write must not make an earlier
+    // LOGIN look newer than a QR created while that write was pending.
     const latestLogin = Math.max(this.lastLoginTimestamp, this.loginArrival?.timestamp ?? 0)
     const reason = typeof created !== 'number' || !Number.isSafeInteger(created) || created <= 0
       || typeof expires !== 'number' || !Number.isSafeInteger(expires) || expires <= created
@@ -1104,8 +1113,8 @@ class PuppetService extends PUPPET.Puppet {
       return undefined
     }
     this.log.info('PuppetService', 'Work login SCAN accepted as local logout boundary: account=%s status=%s created=%s lastLogin=%s',
-      this.currentUserId, scan['status'], created, this.lastLoginTimestamp)
-    return { contactId: this.currentUserId, reason: '账号需要重新扫码登录' }
+      account, scan['status'], created, latestLogin)
+    return { contactId: account, reason: '账号需要重新扫码登录' }
   }
 
   protected bridgeGrpcEventStream (client: GrpcManager): void {
@@ -1141,6 +1150,7 @@ class PuppetService extends PUPPET.Puppet {
           }
         }
         if (type === grpcPuppet.EventType.EVENT_TYPE_REPLAY_COMPLETE) { this.barrierArrivedEpoch = this.eventEpoch }
+        const eventLogin = type === grpcPuppet.EventType.EVENT_TYPE_LOGIN ? this.loginArrival : undefined
         if (logout && !ignoredLogout) {
           // Only a notification still owned by the original logout can confirm its retry.
           if (type === grpcPuppet.EventType.EVENT_TYPE_LOGOUT && this.retryingLogout?.current()) { this.retryingLogout.confirmed = true }
@@ -1182,7 +1192,7 @@ class PuppetService extends PUPPET.Puppet {
             return undefined
           }
           try {
-            await this.recovery.runEvent(rpcCurrent, async (): Promise<void> => this.onGrpcStreamEvent(event, epoch, session, current, logout))
+            await this.recovery.runEvent(rpcCurrent, async (): Promise<void> => this.onGrpcStreamEvent(event, epoch, session, current, logout, eventLogin))
           } catch (error) {
             if (!this.ownsEventWorker(client, epoch)) {
               this.log.error('PuppetService', 'superseded event worker failed: %s', error)
@@ -1396,6 +1406,7 @@ class PuppetService extends PUPPET.Puppet {
     session = this.recovery.session,
     current = (): boolean => this.isEventEpochCurrent(epoch),
     logout?: StreamLogout,
+    loginArrival?: LoginArrival,
   ): Promise<void> {
     if (!this.isEventEpochCurrent(epoch)) { return }
 
@@ -1438,7 +1449,7 @@ class PuppetService extends PUPPET.Puppet {
         {
           const contactId = parseEventObject(payload)?.['contactId']
           if (!isAccountId(contactId)) { throw new Error('Invalid LOGIN account') }
-          await this.acceptLogin(contactId, epoch, session)
+          await this.acceptLogin(contactId, epoch, session, loginArrival)
         }
         break
       case grpcPuppet.EventType.EVENT_TYPE_LOGOUT:

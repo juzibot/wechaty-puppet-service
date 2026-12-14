@@ -938,7 +938,7 @@ test('LOGIN B replacing A still logs in when a logout listener throws', async t 
   } finally { await bounded(service.cleanup()); sinon.restore() }
 })
 
-async function workScanFixture (recoveryEnabled: boolean, tokenPrefix = 'puppet_workeasy_') {
+async function workScanFixture (recoveryEnabled: boolean, tokenPrefix = 'puppet_workeasy_', initialLogin = true) {
   const server = new grpc.Server()
   let stream!: grpc.ServerWritableStream<puppet.EventRequest, puppet.EventResponse>
   let remoteLogouts = 0
@@ -948,9 +948,11 @@ async function workScanFixture (recoveryEnabled: boolean, tokenPrefix = 'puppet_
       call.write(response(puppet.EventType.EVENT_TYPE_HEARTBEAT, {}))
     },
     start: (_call: grpc.ServerUnaryCall<puppet.StartRequest, puppet.StartResponse>, callback: grpc.sendUnaryData<puppet.StartResponse>): void => {
-      stream.write(response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' }))
-      stream.write(response(puppet.EventType.EVENT_TYPE_READY, {}))
-      stream.write(response(puppet.EventType.EVENT_TYPE_REPLAY_COMPLETE, { accountId: 'A', throughSeq: 0 }))
+      if (initialLogin) {
+        stream.write(response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' }))
+        stream.write(response(puppet.EventType.EVENT_TYPE_READY, {}))
+        stream.write(response(puppet.EventType.EVENT_TYPE_REPLAY_COMPLETE, { accountId: 'A', throughSeq: 0 }))
+      }
       callback(null, new puppet.StartResponse())
     },
     logout: (_call: grpc.ServerUnaryCall<puppet.LogoutRequest, puppet.LogoutResponse>, callback: grpc.sendUnaryData<puppet.LogoutResponse>): void => {
@@ -1005,8 +1007,12 @@ async function workScanFixture (recoveryEnabled: boolean, tokenPrefix = 'puppet_
   try {
     await bounded(service.onStart())
     await flush()
-    assert.equal(service.currentUserId, 'A')
-    return { service, events, scanLoginStates, send, flush, freshScan, verify, close }
+    if (initialLogin) { assert.equal(service.currentUserId, 'A') }
+    let receivedScans = 0
+    service.grpcManager.on('data', (event: puppet.EventResponse): void => {
+      if (event.getType() === puppet.EventType.EVENT_TYPE_SCAN) { receivedScans++ }
+    })
+    return { service, events, scanLoginStates, send, flush, freshScan, verify, close, receivedScans: (): number => receivedScans }
   } catch (error) {
     await close()
     throw error
@@ -1017,6 +1023,66 @@ const workScanTokenPrefixes = [ 'puppet_workeasy_', 'puppet_workhermit_', 'puppe
 
 for (const tokenPrefix of workScanTokenPrefixes) {
   for (const recoveryEnabled of [ false, true ]) {
+    for (const scanArrival of [ 'while LOGIN is queued', 'after LOGIN is committed', 'older than queued LOGIN' ]) {
+      test(`Work ${tokenPrefix} QR ${scanArrival} preserves authentication order, recovery=${recoveryEnabled}`, async t => {
+        const f = await workScanFixture(recoveryEnabled, tokenPrefix, false)
+        const entered = deferred()
+        const release = deferred()
+        const store = f.service.store.miscellaneous!
+        const set = store.set.bind(store)
+        let held = false
+        sinon.stub(store, 'set').callsFake(async (key, value): ReturnType<typeof set> => {
+          if (key === 'accountId' && !held) {
+            held = true
+            entered.resolve()
+            await release.promise
+          }
+          return set(key, value)
+        })
+        try {
+          const olderScan = scanArrival === 'older than queued LOGIN' ? await f.freshScan() : undefined
+          if (olderScan) { await until((): boolean => Date.now() > olderScan.createTimestamp!, 'LOGIN newer than QR') }
+          f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+          await bounded(entered.promise)
+          assert.equal(f.service.isLoggedIn, false, 'first LOGIN has not committed')
+          // The QR is created after LOGIN arrived, even if its cursor write takes longer.
+          await new Promise<void>((resolve): void => { setTimeout(resolve, 2) })
+          const scan = olderScan ?? await f.freshScan()
+          if (scanArrival === 'after LOGIN is committed') {
+            await until((): boolean => Date.now() > scan.createTimestamp!, 'LOGIN commit later than QR creation')
+            release.resolve()
+            await f.flush()
+            assert.equal(f.service.currentUserId, 'A')
+          }
+          f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
+          await until((): boolean => f.receivedScans() === 1, 'SCAN received')
+          release.resolve()
+          await f.flush()
+          if (olderScan) {
+            assert.equal(f.service.currentUserId, 'A', 'an older QR must not fence a queued LOGIN')
+            assert.deepEqual(f.scanLoginStates, [ true ])
+            f.send(puppet.EventType.EVENT_TYPE_READY, {})
+            f.send(puppet.EventType.EVENT_TYPE_REPLAY_COMPLETE, { accountId: 'A', throughSeq: 0 })
+            await f.flush()
+          } else {
+            assert.equal(f.service.isLoggedIn, false, 'a fresh waiting QR must leave the SDK waiting for LOGIN')
+            assert.deepEqual(f.scanLoginStates, [ false ])
+            const logins = f.events.filter(event => event === 'login:A').length
+            f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
+            await f.flush()
+            assert.equal(f.service.isLoggedIn, false, 'repeating the same QR must keep the waiting state')
+            f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+            f.send(puppet.EventType.EVENT_TYPE_READY, {})
+            await f.flush()
+            assert.equal(f.service.currentUserId, 'A')
+            assert.equal(f.events.filter(event => event === 'login:A').length, logins + 1, 'a later real LOGIN is delivered')
+          }
+          await f.verify()
+          t.pass('QR freshness follows LOGIN arrival rather than asynchronous commit time')
+        } finally { release.resolve(); await f.close() }
+      })
+    }
+
     test(`Work ${tokenPrefix} new login QR resets cached identity without LOGOUT, recovery=${recoveryEnabled}`, async t => {
       const f = await workScanFixture(recoveryEnabled, tokenPrefix)
       try {
@@ -1139,6 +1205,26 @@ for (const tokenPrefix of workScanTokenPrefixes) {
         }
         await f.verify()
         t.pass('verification, other scan states and invalid QR metadata do not end a session')
+      } finally { await f.close() }
+    })
+
+    test(`Work ${tokenPrefix} queued real LOGOUT owns an adjacent QR boundary, recovery=${recoveryEnabled}`, async t => {
+      const f = await workScanFixture(recoveryEnabled, tokenPrefix)
+      const reasons: unknown[] = []
+      f.service.on('logout', ({ data }): void => { reasons.push(data) })
+      try {
+        const scan = await f.freshScan()
+        f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'actual remote reason' })
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
+        await f.flush()
+        assert.deepEqual(reasons, [ 'actual remote reason' ], 'SCAN must not replace a pending real logout')
+        assert.equal(f.service.isLoggedIn, false)
+        assert.deepEqual(f.scanLoginStates, [ false ])
+        f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+        await f.flush()
+        assert.equal(f.service.currentUserId, 'A')
+        await f.verify()
+        t.pass('received account state reuses the real logout boundary')
       } finally { await f.close() }
     })
 
