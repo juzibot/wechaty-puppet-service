@@ -1013,9 +1013,9 @@ async function workScanFixture (recoveryEnabled: boolean, tokenPrefix = 'puppet_
     service.grpcManager.on('data', (event: puppet.EventResponse): void => {
       if (event.getType() === puppet.EventType.EVENT_TYPE_SCAN) { receivedScans++ }
     })
-    const reconnect = async (): Promise<void> => {
+    const reconnect = async (interrupt = true): Promise<void> => {
       const previous = starts
-      stream.end()
+      if (interrupt) { stream.end() }
       await until(() => starts > previous, 'automatic stream reconnect')
       await flush()
     }
@@ -1029,6 +1029,37 @@ async function workScanFixture (recoveryEnabled: boolean, tokenPrefix = 'puppet_
 const workScanTokenPrefixes = [ 'puppet_workeasy_', 'puppet_workhermit_', 'puppet_workremora_', 'puppet_workmate_', 'puppet_workpro_', 'puppet_workzen_' ]
 
 for (const tokenPrefix of workScanTokenPrefixes) {
+  test(`Work ${tokenPrefix} disconnect inside correction callback retains one real logout`, async t => {
+    const f = await workScanFixture(true, tokenPrefix)
+    const reasons: unknown[] = []
+    const interrupted = deferred()
+    f.service.on('logout', ({ data }): void => {
+      reasons.push(data)
+      if (reasons.length === 1) {
+        assert.equal(f.service.isLoggedIn, true)
+        f.service.grpcManager.emit('end')
+        interrupted.resolve()
+      }
+    })
+    try {
+      const scan = await f.freshScan()
+      f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
+      await bounded(interrupted.promise)
+      await f.reconnect(false)
+      f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'server' })
+      f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'duplicate' })
+      await f.flush()
+      assert.deepEqual(reasons, [ '账号需要重新扫码登录', 'server' ])
+      assert.equal(f.service.isLoggedIn, false)
+      assert.equal(f.service.recoveryState.status, 'offline')
+      f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+      await f.flush()
+      assert.equal(f.service.isLoggedIn, true)
+      await f.verify()
+      t.pass('stream replacement between logout emission and local cleanup preserves the real reason')
+    } finally { await f.close() }
+  })
+
   test(`Work ${tokenPrefix} correction survives reconnect until login, recovery=true`, async t => {
     const f = await workScanFixture(true, tokenPrefix)
     const origins: unknown[] = []
@@ -1051,7 +1082,19 @@ for (const tokenPrefix of workScanTokenPrefixes) {
       assert.equal(matches(scan.qrcode!, scan.createTimestamp! - 1), false)
       assert.equal(f.service.getScanCorrectionContext(), undefined)
       await f.reconnect()
-      assert.equal(matches(scan.qrcode!, scan.createTimestamp!), false)
+      assert.equal(matches(scan.qrcode!, scan.createTimestamp!), true, 'the original callback can finish reading the account')
+      const proofs: boolean[] = []
+      f.service.on('scan', (): void => {
+        const context = f.service.getScanCorrectionContext()
+        proofs.push(context?.kind === 'scan' && context.matches(scan.qrcode!, scan.createTimestamp!))
+      })
+      f.send(puppet.EventType.EVENT_TYPE_SCAN, { ...scan, qrcode: 'other' })
+      f.send(puppet.EventType.EVENT_TYPE_SCAN, { ...scan, expireTimestamp: scan.expireTimestamp! + 1 })
+      f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
+      await f.flush()
+      assert.deepEqual(proofs, [ false, false, true ])
+      const now = sinon.stub(Date, 'now').returns(scan.expireTimestamp!)
+      try { assert.equal(matches(scan.qrcode!, scan.createTimestamp!), false) } finally { now.restore() }
       f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'B', data: 'other' })
       f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'real reason' })
       f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'duplicate' })
@@ -1061,6 +1104,7 @@ for (const tokenPrefix of workScanTokenPrefixes) {
       assert.equal(f.service.recoveryState.status, 'offline')
       f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
       await f.flush()
+      assert.equal(matches(scan.qrcode!, scan.createTimestamp!), false)
       f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: '账号需要重新扫码登录' })
       await f.flush()
       assert.deepEqual(origins, [ 'correction', 'supplement', undefined ])

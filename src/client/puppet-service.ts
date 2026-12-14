@@ -106,7 +106,10 @@ const CLEAR_EVENT_METADATA: ReadonlyMap<string, undefined> = new Map([
 
 interface ScanCorrection {
   readonly contactId: string
-  completed?: boolean
+  readonly qrcode: string
+  readonly created: number
+  readonly expires: number
+  cleanup?: Promise<void>
   reported?: boolean
 }
 
@@ -1057,7 +1060,9 @@ class PuppetService extends PUPPET.Puppet {
     }
   }
 
-  private async acceptStreamLogout (reason: string | undefined, epoch: number, current: () => boolean): Promise<void> {
+  private async acceptStreamLogout (
+    reason: string | undefined, epoch: number, current: () => boolean, correction?: ScanCorrection,
+  ): Promise<void> {
     await this.enqueueAuthentication(epoch, async (): Promise<void> => {
       if (!current()) { return }
       let localLogout: Promise<void> | undefined
@@ -1067,6 +1072,11 @@ class PuppetService extends PUPPET.Puppet {
         this.cancelEndpointReplacement()
         // LOGOUT is a server-side notification, not a request to send the destructive Logout RPC.
         // This event already fenced recovery on arrival. Never fence again in the worker.
+        // The base emits synchronously, then clears the identity on setImmediate.
+        // Capture this queued transition before even a listener can interrupt the stream.
+        if (correction && this.isLoggedIn && this.currentUserId === correction.contactId) {
+          correction.cleanup = this.authenticationQueue
+        }
         localLogout = this.logoutBase(reason)
       }
       if (this.eventMetadataEnabled) {
@@ -1145,7 +1155,22 @@ class PuppetService extends PUPPET.Puppet {
     }
     this.log.info('PuppetService', 'Work login SCAN accepted as local logout boundary: account=%s status=%s created=%s lastLogin=%s',
       account, scan['status'], created, latestLogin)
-    return { contactId: account, reason: '账号需要重新扫码登录', boundary: { contactId: account } }
+    const boundary = { contactId: account, qrcode: scan['qrcode'], created: Number(created), expires: Number(expires) }
+    return { contactId: account, reason: '账号需要重新扫码登录', boundary }
+  }
+
+  private emitLoginScan (scan: PUPPET.payloads.EventScan, boundary?: ScanCorrection): void {
+    // A snapshot on the next stream can repeat exactly this QR. Never extend its
+    // expiry or transfer proof to another QR, login, manager or stopped instance.
+    if (!boundary || scan.type !== PUPPET.types.ScanType.Login || scan.status !== PUPPET.types.ScanStatus.Waiting
+      || scan.qrcode !== boundary.qrcode || scan.createTimestamp !== boundary.created || scan.expireTimestamp !== boundary.expires) {
+      this.emit('scan', scan)
+      return
+    }
+    const matches = (qr: string, created: number): boolean =>
+      this.arrivedAccount?.correction === boundary && this.arrivedAccount.epoch === this.eventEpoch
+      && Date.now() < boundary.expires && qr === boundary.qrcode && created === boundary.created
+    scanCallbacks.run({ owner: this.scanCallbackOwner, context: { kind: 'scan', matches } }, () => this.emit('scan', scan))
   }
 
   protected bridgeGrpcEventStream (client: GrpcManager): void {
@@ -1506,7 +1531,8 @@ class PuppetService extends PUPPET.Puppet {
           if (!notification) { return }
           const correction = notification.supplement
           if (correction) {
-            if (current() && correction.completed && !correction.reported && !this.isLoggedIn) {
+            await correction.cleanup
+            if (current() && correction.cleanup && !correction.reported && !this.isLoggedIn) {
               correction.reported = true
               const context = { kind: 'supplement', contactId: correction.contactId } as const
               scanCallbacks.run({ owner: this.scanCallbackOwner, context }, () =>
@@ -1613,7 +1639,12 @@ class PuppetService extends PUPPET.Puppet {
         const scan = JSON.parse(payload) as PUPPET.payloads.EventScan
         const boundary = logout?.boundary
         if (!boundary) {
-          this.emit('scan', scan)
+          const replay = this.arrivedAccount?.correction
+          if (replay?.cleanup) {
+            await replay.cleanup
+            if (!current()) { return }
+          }
+          this.emitLoginScan(scan, replay?.cleanup ? replay : undefined)
           break
         }
         // If LOGIN B was fenced before its worker ran, A still needs its replacement logout.
@@ -1622,16 +1653,11 @@ class PuppetService extends PUPPET.Puppet {
             this.acceptStreamLogout(`Replaced by ${boundary.contactId}`, epoch, current))
         } else {
           const context = { kind: 'correction', contactId: boundary.contactId } as const
-          const loggedIn = this.isLoggedIn
           await scanCallbacks.run({ owner: this.scanCallbackOwner, context }, async (): Promise<void> =>
-            this.acceptStreamLogout(logout.reason, epoch, current))
-          boundary.completed = loggedIn && !this.isLoggedIn
+            this.acceptStreamLogout(logout.reason, epoch, current, boundary))
         }
         if (!current()) { return }
-        const matches = (qr: string, created: number): boolean =>
-          this.arrivedAccount?.correction === boundary && current()
-          && scan.qrcode === qr && scan.createTimestamp === created
-        scanCallbacks.run({ owner: this.scanCallbackOwner, context: { kind: 'scan', matches } }, () => this.emit('scan', scan))
+        this.emitLoginScan(scan, boundary)
         break
       }
       case grpcPuppet.EventType.EVENT_TYPE_TAG:
@@ -5288,11 +5314,11 @@ class PuppetService extends PUPPET.Puppet {
       return
     }
     this.recovery.begin()
-    // Only a completed local correction survives automatic reconnection of this manager.
+    // Preserve only a correction that actually entered local logout on this manager.
     // LOGIN replaces arrivedAccount and stop/start or provider replacement changes epoch.
     const correction = this.arrivedAccount?.epoch === this.eventEpoch ? this.arrivedAccount.correction : undefined
     this.suspendEventProcessing()
-    if (correction?.completed) {
+    if (correction?.cleanup) {
       this.arrivedAccount = { epoch: this.eventEpoch, contactId: null, correction }
     }
     manager.stopStream()
