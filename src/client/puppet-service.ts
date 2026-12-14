@@ -17,6 +17,7 @@
  *   limitations under the License.
  *
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import util               from 'util'
 import * as PUPPET        from '@juzi/wechaty-puppet'
 
@@ -105,10 +106,20 @@ const CLEAR_EVENT_METADATA: ReadonlyMap<string, undefined> = new Map([
 
 interface ScanCorrection {
   readonly contactId: string
+  completed?: boolean
   reported?: boolean
 }
 
+// Wechaty projects only contactId/data for logout, and projects SCAN separately.
+// Carry trusted origin through its async listener chain, never through wire strings.
+type ScanCorrectionContext =
+  | { readonly kind: 'correction' | 'supplement', readonly contactId: string }
+  | { readonly kind: 'scan', readonly matches: (qr: string, created: number) => boolean }
+
+const scanCallbacks = new AsyncLocalStorage<{ owner: symbol, context: ScanCorrectionContext }>()
+
 interface StreamLogout {
+  readonly boundary?: ScanCorrection
   supplement?: ScanCorrection
   readonly contactId?: string
   readonly reason?: string
@@ -195,6 +206,7 @@ class PuppetService extends PUPPET.Puppet {
   private loginArrival?: LoginArrival
   // Includes duplicate arrivals. Recovery's session does not advance in legacy mode.
   private loginGeneration = 0
+  private readonly scanCallbackOwner = Symbol('scan callback')
   private eventsBlocked = false
   private checkpointQueue: Promise<void> = Promise.resolve()
   private pendingCheckpointRollback?: ReadonlyMap<string, string | undefined>
@@ -1096,6 +1108,12 @@ class PuppetService extends PUPPET.Puppet {
     })
   }
 
+  /** Available only in the callback chain of this SDK instance's scan correction. */
+  getScanCorrectionContext (): ScanCorrectionContext | undefined {
+    const callback = scanCallbacks.getStore()
+    return callback?.owner === this.scanCallbackOwner ? callback.context : undefined
+  }
+
   /** A fresh Work login QR ends only the cached local session, never the remote account. */
   private workScanLogout (payload: string): StreamLogout | undefined {
     const token = envVars.WECHATY_PUPPET_SERVICE_TOKEN(this.options.token)
@@ -1127,7 +1145,7 @@ class PuppetService extends PUPPET.Puppet {
     }
     this.log.info('PuppetService', 'Work login SCAN accepted as local logout boundary: account=%s status=%s created=%s lastLogin=%s',
       account, scan['status'], created, latestLogin)
-    return { contactId: account, reason: '账号需要重新扫码登录' }
+    return { contactId: account, reason: '账号需要重新扫码登录', boundary: { contactId: account } }
   }
 
   protected bridgeGrpcEventStream (client: GrpcManager): void {
@@ -1172,13 +1190,17 @@ class PuppetService extends PUPPET.Puppet {
             // The SCAN already fenced this session. A second fence would cancel a queued SCAN
             // or the first real reason when duplicate notifications arrive together.
             logout.supplement = correction
+            // A reconnected stream may still be waiting for a replay LOGIN that
+            // will never arrive. End that recovery once, before capturing session.
+            if (this.recovery.state.status === 'recovering') { this.recovery.endSession('Account logged out') }
           } else {
             if (scanLogout) { this.loginGeneration++ }
             this.arrivedAccount = {
               epoch: this.eventEpoch,
               contactId: null,
-              correction: scanLogout && this.isLoggedIn && this.currentUserId === scanLogout.contactId
-                ? { contactId: this.currentUserId } : undefined,
+              // Even a pending LOGIN needs a boundary so an adjacent LOGOUT cannot
+              // supersede SCAN. Only an actual local logout permits a reason supplement.
+              correction: scanLogout?.boundary,
             }
             // Reject requests for the ended session now, but keep the stream so SCAN keeps flowing.
             if (this.recovery.enabled) { this.recovery.endSession('Account logged out') }
@@ -1484,9 +1506,11 @@ class PuppetService extends PUPPET.Puppet {
           if (!notification) { return }
           const correction = notification.supplement
           if (correction) {
-            if (current() && !correction.reported && !this.isLoggedIn) {
+            if (current() && correction.completed && !correction.reported && !this.isLoggedIn) {
               correction.reported = true
-              this.emit('logout', { contactId: correction.contactId, data: notification.reason ?? 'logout()' })
+              const context = { kind: 'supplement', contactId: correction.contactId } as const
+              scanCallbacks.run({ owner: this.scanCallbackOwner, context }, () =>
+                this.emit('logout', { contactId: correction.contactId, data: notification.reason ?? 'logout()' }))
             }
           } else {
             await this.acceptStreamLogout(notification.reason, epoch, current)
@@ -1585,19 +1609,31 @@ class PuppetService extends PUPPET.Puppet {
       case grpcPuppet.EventType.EVENT_TYPE_ROOM_ANNOUNCE:
         this.emit('room-announce', JSON.parse(payload) as PUPPET.payloads.EventRoomAnnounce)
         break
-      case grpcPuppet.EventType.EVENT_TYPE_SCAN:
-        if (logout) {
-          // If LOGIN B was fenced before its worker ran, A still needs its replacement logout.
-          if (this.isLoggedIn && this.currentUserId !== logout.contactId) {
-            await this.recovery.runEvent((): boolean => false, async (): Promise<void> =>
-              this.acceptStreamLogout(`Replaced by ${logout.contactId}`, epoch, current))
-          } else {
-            await this.acceptStreamLogout(logout.reason, epoch, current)
-          }
-          if (!current()) { return }
+      case grpcPuppet.EventType.EVENT_TYPE_SCAN: {
+        const scan = JSON.parse(payload) as PUPPET.payloads.EventScan
+        const boundary = logout?.boundary
+        if (!boundary) {
+          this.emit('scan', scan)
+          break
         }
-        this.emit('scan', JSON.parse(payload) as PUPPET.payloads.EventScan)
+        // If LOGIN B was fenced before its worker ran, A still needs its replacement logout.
+        if (this.isLoggedIn && this.currentUserId !== boundary.contactId) {
+          await this.recovery.runEvent((): boolean => false, async (): Promise<void> =>
+            this.acceptStreamLogout(`Replaced by ${boundary.contactId}`, epoch, current))
+        } else {
+          const context = { kind: 'correction', contactId: boundary.contactId } as const
+          const loggedIn = this.isLoggedIn
+          await scanCallbacks.run({ owner: this.scanCallbackOwner, context }, async (): Promise<void> =>
+            this.acceptStreamLogout(logout.reason, epoch, current))
+          boundary.completed = loggedIn && !this.isLoggedIn
+        }
+        if (!current()) { return }
+        const matches = (qr: string, created: number): boolean =>
+          this.arrivedAccount?.correction === boundary && current()
+          && scan.qrcode === qr && scan.createTimestamp === created
+        scanCallbacks.run({ owner: this.scanCallbackOwner, context: { kind: 'scan', matches } }, () => this.emit('scan', scan))
         break
+      }
       case grpcPuppet.EventType.EVENT_TYPE_TAG:
         this.emit('tag', JSON.parse(payload) as PUPPET.payloads.EventTag)
         break
@@ -5252,7 +5288,13 @@ class PuppetService extends PUPPET.Puppet {
       return
     }
     this.recovery.begin()
+    // Only a completed local correction survives automatic reconnection of this manager.
+    // LOGIN replaces arrivedAccount and stop/start or provider replacement changes epoch.
+    const correction = this.arrivedAccount?.epoch === this.eventEpoch ? this.arrivedAccount.correction : undefined
     this.suspendEventProcessing()
+    if (correction?.completed) {
+      this.arrivedAccount = { epoch: this.eventEpoch, contactId: null, correction }
+    }
     manager.stopStream()
     this.recovery.replaceControls()
     clearTimeout(this.inactivityTimer)

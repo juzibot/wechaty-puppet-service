@@ -942,13 +942,14 @@ async function workScanFixture (recoveryEnabled: boolean, tokenPrefix = 'puppet_
   const server = new grpc.Server()
   let stream!: grpc.ServerWritableStream<puppet.EventRequest, puppet.EventResponse>
   let remoteLogouts = 0
+  let starts = 0
   server.addService(puppet.PuppetService, {
     event: (call: typeof stream): void => {
       stream = call
       call.write(response(puppet.EventType.EVENT_TYPE_HEARTBEAT, {}))
     },
     start: (_call: grpc.ServerUnaryCall<puppet.StartRequest, puppet.StartResponse>, callback: grpc.sendUnaryData<puppet.StartResponse>): void => {
-      if (initialLogin) {
+      if (++starts === 1 && initialLogin) {
         stream.write(response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' }))
         stream.write(response(puppet.EventType.EVENT_TYPE_READY, {}))
         stream.write(response(puppet.EventType.EVENT_TYPE_REPLAY_COMPLETE, { accountId: 'A', throughSeq: 0 }))
@@ -1012,7 +1013,13 @@ async function workScanFixture (recoveryEnabled: boolean, tokenPrefix = 'puppet_
     service.grpcManager.on('data', (event: puppet.EventResponse): void => {
       if (event.getType() === puppet.EventType.EVENT_TYPE_SCAN) { receivedScans++ }
     })
-    return { service, events, scanLoginStates, send, flush, freshScan, verify, close, receivedScans: (): number => receivedScans }
+    const reconnect = async (): Promise<void> => {
+      const previous = starts
+      stream.end()
+      await until(() => starts > previous, 'automatic stream reconnect')
+      await flush()
+    }
+    return { service, events, scanLoginStates, send, flush, freshScan, verify, close, reconnect, receivedScans: (): number => receivedScans }
   } catch (error) {
     await close()
     throw error
@@ -1022,8 +1029,50 @@ async function workScanFixture (recoveryEnabled: boolean, tokenPrefix = 'puppet_
 const workScanTokenPrefixes = [ 'puppet_workeasy_', 'puppet_workhermit_', 'puppet_workremora_', 'puppet_workmate_', 'puppet_workpro_', 'puppet_workzen_' ]
 
 for (const tokenPrefix of workScanTokenPrefixes) {
+  test(`Work ${tokenPrefix} correction survives reconnect until login, recovery=true`, async t => {
+    const f = await workScanFixture(true, tokenPrefix)
+    const origins: unknown[] = []
+    const reasons: unknown[] = []
+    f.service.on('logout', ({ data }): void => {
+      origins.push(f.service.getScanCorrectionContext()?.kind)
+      reasons.push(data)
+    })
+    try {
+      const scan = await f.freshScan()
+      let matches!: (qr: string, created: number) => boolean
+      f.service.once('scan', (): void => {
+        const context = f.service.getScanCorrectionContext()
+        if (context?.kind === 'scan') { matches = context.matches }
+      })
+      f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
+      await f.flush()
+      assert.equal(matches(scan.qrcode!, scan.createTimestamp!), true)
+      assert.equal(matches('other', scan.createTimestamp!), false)
+      assert.equal(matches(scan.qrcode!, scan.createTimestamp! - 1), false)
+      assert.equal(f.service.getScanCorrectionContext(), undefined)
+      await f.reconnect()
+      assert.equal(matches(scan.qrcode!, scan.createTimestamp!), false)
+      f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'B', data: 'other' })
+      f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'real reason' })
+      f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'duplicate' })
+      await f.flush()
+      assert.deepEqual(reasons, [ '账号需要重新扫码登录', 'real reason' ])
+      assert.deepEqual(origins, [ 'correction', 'supplement' ])
+      assert.equal(f.service.recoveryState.status, 'offline')
+      f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+      await f.flush()
+      f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: '账号需要重新扫码登录' })
+      await f.flush()
+      assert.deepEqual(origins, [ 'correction', 'supplement', undefined ])
+      f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+      await f.flush()
+      await f.verify()
+      t.pass('the new stream delivers the real reason once without reopening the old session')
+    } finally { await f.close() }
+  })
+
   for (const recoveryEnabled of [ false, true ]) {
-    for (const scanArrival of [ 'while LOGIN is queued', 'after LOGIN is committed', 'older than queued LOGIN' ]) {
+    for (const scanArrival of [ 'while LOGIN is queued', 'before adjacent LOGOUT', 'after LOGIN is committed', 'older than queued LOGIN' ]) {
       test(`Work ${tokenPrefix} QR ${scanArrival} preserves authentication order, recovery=${recoveryEnabled}`, async t => {
         const f = await workScanFixture(recoveryEnabled, tokenPrefix, false)
         const entered = deferred()
@@ -1056,6 +1105,9 @@ for (const tokenPrefix of workScanTokenPrefixes) {
           }
           f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
           await until((): boolean => f.receivedScans() === 1, 'SCAN received')
+          if (scanArrival === 'before adjacent LOGOUT') {
+            f.service.grpcManager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'ended' }))
+          }
           release.resolve()
           await f.flush()
           if (olderScan) {
@@ -1067,6 +1119,9 @@ for (const tokenPrefix of workScanTokenPrefixes) {
           } else {
             assert.equal(f.service.isLoggedIn, false, 'a fresh waiting QR must leave the SDK waiting for LOGIN')
             assert.deepEqual(f.scanLoginStates, [ false ])
+            if (scanArrival === 'before adjacent LOGOUT') {
+              assert.deepEqual(f.events, [ 'scan' ], 'no logout for a never-applied LOGIN')
+            }
             const logins = f.events.filter(event => event === 'login:A').length
             assert.equal(logins, scanArrival === 'after LOGIN is committed' ? 1 : 0, 'no obsolete LOGIN callback before SCAN')
             f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
