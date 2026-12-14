@@ -526,7 +526,7 @@ for (const recoveryEnabled of [ true, false ]) {
 }
 
 for (const recoveryEnabled of [ true, false ]) {
-  for (const notification of [ 'other account LOGOUT', 'WorkEasy login SCAN' ]) {
+  for (const notification of [ 'other account LOGOUT', 'WorkEasy login SCAN', 'SCAN after queued duplicate LOGIN' ]) {
     test(`${notification} cannot confirm a pending remote logout, recovery=${recoveryEnabled}`, async t => {
       let calls = 0
       const harness = await startHarness({
@@ -538,8 +538,15 @@ for (const recoveryEnabled of [ true, false ]) {
           cb(null, new puppet.LogoutResponse())
         },
       })
+      let release!: () => void
+      const held = new Promise<void>(resolve => { release = resolve })
       try {
         await harness.service.onStart(); await until(() => harness.service.isLoggedIn)
+        if (notification === 'SCAN after queued duplicate LOGIN') {
+          await Reflect.get(harness.service, 'eventQueue')
+          Reflect.set(harness.service, 'eventQueue', held)
+          harness.deliver(login('A'))
+        }
         const result = harness.service.logoutWithRetry('restricted', { intervalMilliseconds: 150 })
         await until(() => harness.logoutCalls() === 1)
         const now = Date.now()
@@ -555,8 +562,11 @@ for (const recoveryEnabled of [ true, false ]) {
           }))
         await bounded(result)
         assert.equal(harness.logoutCalls(), 2, 'the unrelated notification cannot replace a remote acknowledgement')
+        release()
+        await bounded(Reflect.get(harness.service, 'eventQueue'))
+        assert.equal(harness.service.isLoggedIn, false, 'a queued duplicate cannot reopen the ended account')
         t.pass('only the original account remote confirmation completes the pending operation')
-      } finally { await harness.close(); sinon.restore() }
+      } finally { release(); await harness.close(); sinon.restore() }
     })
   }
 }

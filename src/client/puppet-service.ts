@@ -103,7 +103,13 @@ const CLEAR_EVENT_METADATA: ReadonlyMap<string, undefined> = new Map([
   [ 'lastEventSeq', undefined ], [ 'lastEventTimestamp', undefined ], [ 'accountId', undefined ],
 ])
 
+interface ScanCorrection {
+  readonly contactId: string
+  reported?: boolean
+}
+
 interface StreamLogout {
+  supplement?: ScanCorrection
   readonly contactId?: string
   readonly reason?: string
 }
@@ -132,6 +138,7 @@ interface ListenerDrain {
   readonly pending: Set<Promise<void>>
 }
 interface LoginArrival {
+  readonly generation: number
   readonly contactId: string
   readonly timestamp: number
   applied?: boolean
@@ -186,6 +193,8 @@ class PuppetService extends PUPPET.Puppet {
   private eventQueue: Promise<void> = Promise.resolve()
   private eventEpoch = 0
   private loginArrival?: LoginArrival
+  // Includes duplicate arrivals. Recovery's session does not advance in legacy mode.
+  private loginGeneration = 0
   private eventsBlocked = false
   private checkpointQueue: Promise<void> = Promise.resolve()
   private pendingCheckpointRollback?: ReadonlyMap<string, string | undefined>
@@ -218,7 +227,7 @@ class PuppetService extends PUPPET.Puppet {
   private uncommittedCheckpoint?: { seq: number, timestamp: string, manager: GrpcManager }
   // Account state last received on the current event epoch (null after LOGOUT); a new epoch
   // (reconnect, reset, switch) starts unknown and falls back to the processed state.
-  private arrivedAccount?: { epoch: number, contactId: string | null }
+  private arrivedAccount?: { epoch: number, contactId: string | null, correction?: ScanCorrection }
   // Epoch in which this stream's replay barrier arrived (Work sends one per stream). A switch
   // carries it into the new epoch; a new stream starts a new epoch without it.
   private barrierArrivedEpoch?: number
@@ -908,7 +917,9 @@ class PuppetService extends PUPPET.Puppet {
   private async acceptLogin (contactId: string, epoch: number, session: number, arrival?: LoginArrival): Promise<void> {
     // A LOGOUT (or switch) that arrived meanwhile ended the session this LOGIN belongs to; it must
     // not then open the gate or log in. Checked again after every await.
-    const current = (): boolean => this.isEventEpochCurrent(epoch) && (!this.recovery.enabled || this.recovery.session === session)
+    const current = (): boolean => this.isEventEpochCurrent(epoch)
+      && (!this.recovery.enabled || this.recovery.session === session)
+      && (!arrival || arrival.generation === this.loginGeneration)
     await this.enqueueAuthentication(epoch, async (): Promise<void> => {
       if (!current()) { return }
       // A LOGIN is never refused: earlier failures belong to restart preparation, and an account
@@ -953,7 +964,7 @@ class PuppetService extends PUPPET.Puppet {
    * an unprocessed logout of a different account can still deliver its original reason locally.
    */
   private switchOnArrival (contactId: string): void {
-    this.loginArrival = { contactId, timestamp: Date.now() }
+    this.loginArrival = { contactId, timestamp: Date.now(), generation: this.loginGeneration }
     // After a LOGOUT (seen here, or already processed) no account is current: never a switch.
     const seen = this.arrivedAccount?.epoch === this.eventEpoch ? this.arrivedAccount : undefined
     // A replay compares with the account it is replaying (it may lag the login if the cursor store
@@ -1076,6 +1087,8 @@ class PuppetService extends PUPPET.Puppet {
     })
 
     this.on('logout', ({ contactId }): void => {
+      // A late server reason for a corrected session has no live payload store to close.
+      if (!this.isLoggedIn) { return }
       this.log.verbose('PuppetService', 'hookPayloadStore() this.on(logout) contactId: "%s"', contactId)
       void this.trackSdkLifecycle(async (): Promise<void> => {
         await this._payloadStore.stop()
@@ -1089,9 +1102,9 @@ class PuppetService extends PUPPET.Puppet {
     // Include a LOGIN received but not yet applied, never one already ended by
     // a public logout. Null means a real LOGOUT already owns this boundary.
     const received = this.arrivedAccount?.epoch === this.eventEpoch ? this.arrivedAccount : undefined
-    const pending = received?.contactId === this.loginArrival?.contactId && !this.loginArrival?.applied
-      ? received?.contactId : undefined
-    const account = pending ?? (received?.contactId === null || !this.isLoggedIn ? undefined : this.currentUserId)
+    if (received && (received.contactId === null || this.loginArrival?.generation !== this.loginGeneration)) { return undefined }
+    const pending = received?.contactId && !this.loginArrival?.applied ? received.contactId : undefined
+    const account = pending ?? (this.isLoggedIn ? this.currentUserId : undefined)
     if (!WORK_LOGIN_SCAN_TOKEN.test(token) || !account) { return undefined }
     const scan = parseEventObject(payload)
     if (scan?.['type'] !== PUPPET.types.ScanType.Login || scan['status'] !== PUPPET.types.ScanStatus.Waiting
@@ -1132,9 +1145,10 @@ class PuppetService extends PUPPET.Puppet {
         const scanLogout = type === grpcPuppet.EventType.EVENT_TYPE_SCAN ? this.workScanLogout(event.getPayload()) : undefined
         const logout = type === grpcPuppet.EventType.EVENT_TYPE_LOGOUT ? parseStreamLogout(event.getPayload()) : scanLogout
         const loginArrival = this.loginArrival
+        const received = this.arrivedAccount?.epoch === this.eventEpoch ? this.arrivedAccount : undefined
+        const correction = received?.correction
         const activeAccount = logout
-          ? (this.arrivedAccount?.epoch === this.eventEpoch ? this.arrivedAccount.contactId : undefined)
-            ?? (this.isLoggedIn ? this.currentUserId : this.recovery.account)
+          ? received?.contactId ?? correction?.contactId ?? (this.isLoggedIn ? this.currentUserId : this.recovery.account)
           : undefined
         const mismatchedLogout = logout?.contactId !== undefined && activeAccount !== undefined && logout.contactId !== activeAccount
         const ignoredLogout = type === grpcPuppet.EventType.EVENT_TYPE_LOGOUT && (!logout || mismatchedLogout)
@@ -1154,9 +1168,21 @@ class PuppetService extends PUPPET.Puppet {
         if (logout && !ignoredLogout) {
           // Only a notification still owned by the original logout can confirm its retry.
           if (type === grpcPuppet.EventType.EVENT_TYPE_LOGOUT && this.retryingLogout?.current()) { this.retryingLogout.confirmed = true }
-          this.arrivedAccount = { epoch: this.eventEpoch, contactId: null }
-          // Reject requests for the ended session now, but keep the stream so SCAN keeps flowing.
-          if (this.recovery.enabled) { this.recovery.endSession('Account logged out') }
+          if (correction) {
+            // The SCAN already fenced this session. A second fence would cancel a queued SCAN
+            // or the first real reason when duplicate notifications arrive together.
+            logout.supplement = correction
+          } else {
+            if (scanLogout) { this.loginGeneration++ }
+            this.arrivedAccount = {
+              epoch: this.eventEpoch,
+              contactId: null,
+              correction: scanLogout && this.isLoggedIn && this.currentUserId === scanLogout.contactId
+                ? { contactId: this.currentUserId } : undefined,
+            }
+            // Reject requests for the ended session now, but keep the stream so SCAN keeps flowing.
+            if (this.recovery.enabled) { this.recovery.endSession('Account logged out') }
+          }
         }
         const epoch = this.eventEpoch
         // Captured after this event's own fence: an event received before a LOGOUT or switch keeps
@@ -1169,9 +1195,9 @@ class PuppetService extends PUPPET.Puppet {
         // A QR boundary must clear the old identity before a following same-account LOGIN runs.
         const current = (): boolean => ownsSession() && (!logout || !!scanLogout
           || this.loginArrival === loginArrival
-          || (logoutAccount !== undefined && this.loginArrival?.contactId !== logoutAccount))
+          || (!logout.supplement && logoutAccount !== undefined && this.loginArrival?.contactId !== logoutAccount))
         // Listeners can issue explicit requests, but they must not inherit a newer login's authority.
-        const rpcCurrent = (): boolean => ownsSession() && (!logout || this.loginArrival === loginArrival)
+        const rpcCurrent = (): boolean => ownsSession() && !logout?.supplement && (!logout || this.loginArrival === loginArrival)
         // Session boundaries are applied on arrival only. A LOGOUT or LOGIN worker therefore never
         // fences again, and an event received in a session that has since ended (e.g. a duplicate
         // LOGIN queued before a LOGOUT) is discarded instead of reopening the ended session. In a
@@ -1456,7 +1482,15 @@ class PuppetService extends PUPPET.Puppet {
         {
           const notification = logout ?? parseStreamLogout(payload)
           if (!notification) { return }
-          await this.acceptStreamLogout(notification.reason, epoch, current)
+          const correction = notification.supplement
+          if (correction) {
+            if (current() && !correction.reported && !this.isLoggedIn) {
+              correction.reported = true
+              this.emit('logout', { contactId: correction.contactId, data: notification.reason ?? 'logout()' })
+            }
+          } else {
+            await this.acceptStreamLogout(notification.reason, epoch, current)
+          }
           if (!current()) { return }
         }
         break
@@ -1553,7 +1587,13 @@ class PuppetService extends PUPPET.Puppet {
         break
       case grpcPuppet.EventType.EVENT_TYPE_SCAN:
         if (logout) {
-          await this.acceptStreamLogout(logout.reason, epoch, current)
+          // If LOGIN B was fenced before its worker ran, A still needs its replacement logout.
+          if (this.isLoggedIn && this.currentUserId !== logout.contactId) {
+            await this.recovery.runEvent((): boolean => false, async (): Promise<void> =>
+              this.acceptStreamLogout(`Replaced by ${logout.contactId}`, epoch, current))
+          } else {
+            await this.acceptStreamLogout(logout.reason, epoch, current)
+          }
           if (!current()) { return }
         }
         this.emit('scan', JSON.parse(payload) as PUPPET.payloads.EventScan)
@@ -1635,6 +1675,7 @@ class PuppetService extends PUPPET.Puppet {
     const current = (): boolean => this.isLogoutRequestCurrent(fence, eventCurrent)
     await this.enqueueAuthentication(fence.epoch, async (): Promise<void> => {
       if (!current()) { throw new Error('Superseded logout request') }
+      if (WORK_LOGIN_SCAN_TOKEN.test(envVars.WECHATY_PUPPET_SERVICE_TOKEN(this.options.token))) { this.loginGeneration++ }
       this.lastAuthenticatedAccount = undefined
       this.cancelEndpointReplacement()
       await this.logoutBase(reason)
@@ -1671,6 +1712,7 @@ class PuppetService extends PUPPET.Puppet {
       this.lastAuthenticatedAccount = undefined
       this.cancelEndpointReplacement()
       // Ends this session's requests but keeps the stream recoverable for SCAN and the next LOGIN.
+      this.loginGeneration++
       this.recovery.endSession(reason ?? 'Account logged out')
       loggedOut = true
       const manager = fence.manager

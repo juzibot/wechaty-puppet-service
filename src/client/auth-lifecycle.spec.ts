@@ -1068,6 +1068,7 @@ for (const tokenPrefix of workScanTokenPrefixes) {
             assert.equal(f.service.isLoggedIn, false, 'a fresh waiting QR must leave the SDK waiting for LOGIN')
             assert.deepEqual(f.scanLoginStates, [ false ])
             const logins = f.events.filter(event => event === 'login:A').length
+            assert.equal(logins, scanArrival === 'after LOGIN is committed' ? 1 : 0, 'no obsolete LOGIN callback before SCAN')
             f.send(puppet.EventType.EVENT_TYPE_SCAN, scan)
             await f.flush()
             assert.equal(f.service.isLoggedIn, false, 'repeating the same QR must keep the waiting state')
@@ -1208,6 +1209,36 @@ for (const tokenPrefix of workScanTokenPrefixes) {
       } finally { await f.close() }
     })
 
+    test(`Work ${tokenPrefix} real LOGOUT after QR correction reports its reason once, recovery=${recoveryEnabled}`, async t => {
+      const f = await workScanFixture(recoveryEnabled, tokenPrefix)
+      const reasons: unknown[] = []
+      f.service.on('logout', ({ data }): void => { reasons.push(data) })
+      try {
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, await f.freshScan())
+        await f.flush()
+        f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'B', data: 'wrong account' })
+        await f.flush()
+        assert.deepEqual(reasons, [ '账号需要重新扫码登录' ])
+        for (let i = 0; i < 2; i++) {
+          f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'actual remote reason' })
+        }
+        await f.flush()
+        f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'late duplicate' })
+        await f.flush()
+        assert.deepEqual(reasons, [ '账号需要重新扫码登录', 'actual remote reason' ])
+        assert.deepEqual(f.events, [ 'login:A', 'logout:A', 'scan', 'logout:A' ])
+        assert.equal(f.service.isLoggedIn, false)
+        f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'B' })
+        await f.flush()
+        f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'old session' })
+        await f.flush()
+        assert.equal(f.service.currentUserId, 'B')
+        assert.equal(reasons.length, 2)
+        await f.verify()
+        t.pass('only the corrected account can report a late reason, once')
+      } finally { await f.close() }
+    })
+
     test(`Work ${tokenPrefix} queued real LOGOUT owns an adjacent QR boundary, recovery=${recoveryEnabled}`, async t => {
       const f = await workScanFixture(recoveryEnabled, tokenPrefix)
       const reasons: unknown[] = []
@@ -1260,6 +1291,61 @@ for (const tokenPrefix of [ 'puppet_workmock_', 'puppet_mockwecom_', 'puppet_wor
         await f.verify()
         t.pass('only the six exact Work prefixes participate in local scan cleanup')
       } finally { await f.close() }
+    })
+  }
+}
+
+for (const recoveryEnabled of [ false, true ]) {
+  test(`a queued logout supplement expires when the next LOGIN arrives, recovery=${recoveryEnabled}`, async t => {
+    const f = await workScanFixture(recoveryEnabled)
+    const reasons: unknown[] = []
+    f.service.on('logout', ({ data }): void => { reasons.push(data) })
+    try {
+      const manager = f.service.grpcManager
+      manager.emit('data', response(puppet.EventType.EVENT_TYPE_SCAN, await f.freshScan()))
+      manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'first reason' }))
+      await f.flush()
+      assert.deepEqual(reasons, [ '账号需要重新扫码登录', 'first reason' ])
+      f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+      await f.flush()
+      f.send(puppet.EventType.EVENT_TYPE_SCAN, await f.freshScan())
+      await f.flush()
+      manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: 'stale' }))
+      manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'B' }))
+      await f.flush()
+      assert.deepEqual(reasons, [ '账号需要重新扫码登录', 'first reason', '账号需要重新扫码登录' ])
+      assert.equal(f.service.currentUserId, 'B')
+      await f.verify()
+      t.pass('a real reason follows an adjacent QR but cannot cross the next login')
+    } finally { await f.close() }
+  })
+
+  for (const account of [ 'A', 'B' ]) {
+    test(`QR supersedes queued LOGINs for ${account} without losing previous account cleanup, recovery=${recoveryEnabled}`, async t => {
+      const f = await workScanFixture(recoveryEnabled)
+      const reasons: unknown[] = []
+      f.service.on('logout', ({ data }): void => { reasons.push(data) })
+      const release = deferred()
+      try {
+        Reflect.set(f.service, 'eventQueue', release.promise)
+        const manager = f.service.grpcManager
+        for (let i = 0; i < 2; i++) {
+          manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: account }))
+        }
+        const receivedAt = Date.now()
+        await until((): boolean => Date.now() > receivedAt)
+        manager.emit('data', response(puppet.EventType.EVENT_TYPE_SCAN, await f.freshScan()))
+        release.resolve()
+        await f.flush()
+        assert.deepEqual(f.events, [ 'login:A', 'logout:A', 'scan' ])
+        assert.deepEqual(reasons, [ account === 'A' ? '账号需要重新扫码登录' : 'Replaced by B' ])
+        assert.equal(f.service.isLoggedIn, false)
+        f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: account })
+        await f.flush()
+        assert.equal(f.service.currentUserId, account)
+        await f.verify()
+        t.pass('cleanup belongs to A and stale logins cannot reopen the account')
+      } finally { release.resolve(); await f.close() }
     })
   }
 }
