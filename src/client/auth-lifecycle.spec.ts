@@ -1137,7 +1137,47 @@ for (const recoveryEnabled of [ false, true ]) {
     } finally { await f.close() }
   })
 
-  test(`non-WorkEasy login QR preserves existing behavior, recovery=${recoveryEnabled}`, async t => {
+  for (const prefix of [ 'puppet_workmock_', 'puppet_mockwecom_' ]) {
+    test(`${prefix} reissues a login QR without server LOGOUT, recovery=${recoveryEnabled}`, async t => {
+      const f = await workEasyScanFixture(recoveryEnabled, prefix)
+      const corrections: boolean[] = []
+      f.service.on('logout', ({ contactId }): void => {
+        corrections.push(f.service.isMockScanCorrection(contactId))
+        assert.equal(f.service.isMockScanCorrection('B'), false)
+      })
+      try {
+        const qr = await f.freshScan()
+        for (const other of [ { type: undefined }, { type: PUPPET.types.ScanType.Verify }, { expireTimestamp: 1 } ]) {
+          f.send(puppet.EventType.EVENT_TYPE_SCAN, { ...qr, ...other })
+        }
+        await f.flush()
+        assert.deepEqual(f.scanLoginStates, [ true, true, true ])
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, qr)
+        f.send(puppet.EventType.EVENT_TYPE_SCAN, qr)
+        await f.flush()
+        assert.equal(f.service.isLoggedIn, false)
+        assert.deepEqual(corrections, [ true ])
+        assert.equal(f.service.isMockScanCorrection('A'), false)
+        f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+        f.send(puppet.EventType.EVENT_TYPE_READY, {})
+        await f.flush()
+        assert.equal(f.service.currentUserId, 'A')
+        assert.equal(f.events.filter(e => e === 'login:A').length, 2)
+        if (recoveryEnabled) { assert.equal(f.service.recoveryState.status, 'ready') }
+        f.send(puppet.EventType.EVENT_TYPE_LOGOUT, { contactId: 'A', data: '账号需要重新扫码登录' })
+        await f.flush()
+        assert.deepEqual(corrections, [ true, false ])
+        assert.equal(f.service.isLoggedIn, false)
+        f.send(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A' })
+        f.send(puppet.EventType.EVENT_TYPE_READY, {})
+        await f.flush()
+        await f.verify()
+        t.pass('only the local correction carries the mock origin')
+      } finally { await f.close() }
+    })
+  }
+
+  test(`unrelated login QR preserves existing behavior, recovery=${recoveryEnabled}`, async t => {
     const f = await workEasyScanFixture(recoveryEnabled, 'puppet_workhermit_')
     try {
       f.send(puppet.EventType.EVENT_TYPE_SCAN, await f.freshScan())
@@ -1146,7 +1186,7 @@ for (const recoveryEnabled of [ false, true ]) {
       assert.deepEqual(f.events, [ 'login:A', 'scan' ])
       assert.deepEqual(f.scanLoginStates, [ true ])
       await f.verify()
-      t.pass('the new local logout is limited to WorkEasy')
+      t.pass('WorkHermit keeps its existing session')
     } finally { await f.close() }
   })
 }

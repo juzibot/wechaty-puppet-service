@@ -17,6 +17,7 @@
  *   limitations under the License.
  *
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import util               from 'util'
 import * as PUPPET        from '@juzi/wechaty-puppet'
 
@@ -102,7 +103,12 @@ const CLEAR_EVENT_METADATA: ReadonlyMap<string, undefined> = new Map([
   [ 'lastEventSeq', undefined ], [ 'lastEventTimestamp', undefined ], [ 'accountId', undefined ],
 ])
 
+// Wechaty projects only contactId and reason. A mock can inject any real
+// logout text, so keep the local origin outside the wire payload.
+const mockScanLogout = new AsyncLocalStorage<{ owner: symbol, contactId: string }>()
+
 interface StreamLogout {
+  readonly mockCorrection?: boolean
   readonly contactId?: string
   readonly reason?: string
 }
@@ -1130,10 +1136,19 @@ class PuppetService extends PUPPET.Puppet {
     })
   }
 
-  /** A fresh WorkEasy login QR ends only the cached local session, never the remote account. */
-  private workEasyScanLogout (payload: string): StreamLogout | undefined {
+  private readonly scanOwner = Symbol('mock scan')
+
+  isMockScanCorrection (contactId: string): boolean {
+    const origin = mockScanLogout.getStore()
+    return origin?.owner === this.scanOwner && origin.contactId === contactId
+  }
+
+  /** A fresh WorkEasy or WeCom mock login QR ends only the cached local session. */
+  private loginScanLogout (payload: string): StreamLogout | undefined {
     const token = envVars.WECHATY_PUPPET_SERVICE_TOKEN(this.options.token)
-    if (!token.startsWith('puppet_workeasy_') || !this.isLoggedIn) { return undefined }
+    const mockCorrection = token.startsWith('puppet_workmock_') || token.startsWith('puppet_mockwecom_')
+    if ((!mockCorrection && !token.startsWith('puppet_workeasy_')) || !this.isLoggedIn) { return undefined }
+    const provider = mockCorrection ? 'WeCom mock' : 'WorkEasy'
     const scan = parseEventObject(payload)
     if (scan?.['type'] !== PUPPET.types.ScanType.Login || scan['status'] !== PUPPET.types.ScanStatus.Waiting
       || typeof scan['qrcode'] !== 'string' || !scan['qrcode'].trim()) { return undefined }
@@ -1149,12 +1164,12 @@ class PuppetService extends PUPPET.Puppet {
         : created > now ? 'future creation time'
           : expires <= now ? 'expired QR' : undefined
     if (reason) {
-      this.log.verbose('PuppetService', 'WorkEasy login SCAN kept local session: %s', reason)
+      this.log.verbose('PuppetService', '%s login SCAN kept local session: %s', provider, reason)
       return undefined
     }
-    this.log.info('PuppetService', 'WorkEasy login SCAN accepted as local logout boundary: account=%s status=%s created=%s lastLogin=%s',
+    this.log.info('PuppetService', '%s login SCAN accepted as local logout boundary: account=%s status=%s created=%s lastLogin=%s', provider,
       this.currentUserId, scan['status'], created, this.lastLoginTimestamp)
-    return { contactId: this.currentUserId, reason: '账号需要重新扫码登录' }
+    return { contactId: this.currentUserId, reason: '账号需要重新扫码登录', mockCorrection }
   }
 
   protected bridgeGrpcEventStream (client: GrpcManager): void {
@@ -1169,7 +1184,7 @@ class PuppetService extends PUPPET.Puppet {
         if (client !== this._grpcManager || this.eventsBlocked || this.restartRequested) { return }
         this.touchRecoveryStream()
         const type = event.getType()
-        const scanLogout = type === grpcPuppet.EventType.EVENT_TYPE_SCAN ? this.workEasyScanLogout(event.getPayload()) : undefined
+        const scanLogout = type === grpcPuppet.EventType.EVENT_TYPE_SCAN ? this.loginScanLogout(event.getPayload()) : undefined
         const logout = type === grpcPuppet.EventType.EVENT_TYPE_LOGOUT ? parseStreamLogout(event.getPayload()) : scanLogout
         const loginArrival = this.loginArrival
         const activeAccount = logout
@@ -1591,7 +1606,12 @@ class PuppetService extends PUPPET.Puppet {
         break
       case grpcPuppet.EventType.EVENT_TYPE_SCAN:
         if (logout) {
-          await this.acceptStreamLogout(logout.reason, epoch, current)
+          const correct = (): Promise<void> => this.acceptStreamLogout(logout.reason, epoch, current)
+          if (logout.mockCorrection && logout.contactId) {
+            await mockScanLogout.run({ owner: this.scanOwner, contactId: logout.contactId }, correct)
+          } else {
+            await correct()
+          }
           if (!current()) { return }
         }
         this.emit('scan', JSON.parse(payload) as PUPPET.payloads.EventScan)
