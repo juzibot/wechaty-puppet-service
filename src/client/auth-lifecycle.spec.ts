@@ -1181,12 +1181,51 @@ for (const recoveryEnabled of [ false, true ]) {
       } finally { await bounded(service.cleanup()); sinon.restore() }
     })
 
+    test(`${prefix} resumes a pending rescan on a new stream, recovery=${recoveryEnabled}`, async t => {
+      const { service, manager } = fixture(undefined, undefined, recoveryEnabled, prefix)
+      const next = new GrpcManager({ token: `insecure_${randomUUID()}` })
+      sinon.stub(next, 'stopStream'); sinon.stub(next, 'stop').resolves()
+      const events: string[] = []
+      service.on('login', (): void => { events.push('login') })
+      service.on('scan', ({ qrcode }): void => { events.push(service.isMockRescan() && qrcode ? qrcode : 'unmarked') })
+      const qr = (qrcode: string): puppet.EventResponse => {
+        const now = Date.now() - 300000
+        return response(puppet.EventType.EVENT_TYPE_SCAN, {
+          type: PUPPET.types.ScanType.Login,
+          status: PUPPET.types.ScanStatus.Waiting,
+          qrcode,
+          mockLoginId: 'original',
+          mockServerTimestamp: now,
+          createTimestamp: now,
+          expireTimestamp: now + 60000,
+        })
+      }
+      try {
+        manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A', mockLoginId: 'original' }))
+        await flushStream(service, manager)
+        manager.emit('data', qr('first'))
+        await flushStream(service, manager)
+        service.attach(next)
+        next.emit('data', qr('renewal'))
+        await flushStream(service, next)
+        assert.equal(service.isLoggedIn, false)
+        next.emit('data', response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A', mockLoginId: 'next' }))
+        next.emit('data', qr('stale'))
+        next.emit('data', response(puppet.EventType.EVENT_TYPE_READY, {}))
+        await flushStream(service, next)
+        assert.deepEqual(events, [ 'login', 'first', 'renewal', 'login' ])
+        assert.equal(service.currentUserId, 'A')
+        t.pass('renewal survives transport replacement, stale QR cannot replace a new login')
+      } finally { await bounded(service.cleanup()); sinon.restore() }
+    })
+
     test(`${prefix} rescan during first account write, recovery=${recoveryEnabled}`, async t => {
       const { service, manager } = fixture(undefined, undefined, recoveryEnabled, prefix)
       const entered = deferred()
       const release = deferred()
       const events: string[] = []
       service.on('login', (): void => { events.push('login') })
+      service.on('ready', (): void => { events.push('ready') })
       service.on('logout', (): void => { events.push('unexpected logout') })
       service.on('scan', (): void => {
         events.push(service.isLoggedIn ? 'online scan' : service.isMockRescan() ? 'rescan' : 'ordinary scan')
@@ -1201,6 +1240,7 @@ for (const recoveryEnabled of [ false, true ]) {
       try {
         manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A', mockLoginId: 'first' }))
         await bounded(entered.promise)
+        manager.emit('data', response(puppet.EventType.EVENT_TYPE_READY, {}))
         const now = Date.now()
         manager.emit('data', response(puppet.EventType.EVENT_TYPE_SCAN, {
           type: PUPPET.types.ScanType.Login,
@@ -1211,11 +1251,12 @@ for (const recoveryEnabled of [ false, true ]) {
           createTimestamp: now,
           expireTimestamp: now + 60000,
         }))
+        manager.emit('data', response(puppet.EventType.EVENT_TYPE_READY, {}))
         manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A', mockLoginId: 'next' }))
         manager.emit('data', response(puppet.EventType.EVENT_TYPE_READY, {}))
         release.resolve()
         await flushStream(service, manager)
-        assert.deepEqual(events, [ 'rescan', 'login' ])
+        assert.deepEqual(events, [ 'rescan', 'login', 'ready' ])
         assert.equal(service.isMockRescan(), false)
         assert.equal(service.currentUserId, 'A')
         assert.equal(await get('accountId'), 'A')

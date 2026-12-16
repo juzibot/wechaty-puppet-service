@@ -1270,6 +1270,10 @@ class PuppetService extends PUPPET.Puppet {
         // B's LOGOUT owns the remaining local transition.
         this.eventQueue = this.eventQueue.then(async (): Promise<void> => {
           if (!this.ownsEventWorker(client, epoch)) { return undefined }
+          // Mock READY is unsequenced. Discard it if a rescan cancelled the
+          // queued LOGIN, or it arrived while still waiting for the next LOGIN.
+          if (type === grpcPuppet.EventType.EVENT_TYPE_READY && this.mockScanGeneration > 0
+            && (generation !== this.mockScanGeneration || !this.isLoggedIn)) { return undefined }
           if (ignoredLogout) {
             this.log.warn('PuppetService', 'discarding %s LOGOUT without fencing', logout ? 'mismatched' : 'malformed')
             // A barrier counts consumed frames even when an inapplicable notification must
