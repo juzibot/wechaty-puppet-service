@@ -234,8 +234,8 @@ test('real gRPC logout listener can explicitly logout without echoing either not
   }
 })
 
-function fixture (logout: () => Promise<void> = async (): Promise<void> => {}, startStore: () => Promise<void> = async (): Promise<void> => {}, recoveryEnabled = false): { service: AuthService, manager: GrpcManager } {
-  const service = new AuthService({ token: `insecure_${randomUUID()}`, recovery: { enabled: recoveryEnabled } })
+function fixture (logout: () => Promise<void> = async (): Promise<void> => {}, startStore: () => Promise<void> = async (): Promise<void> => {}, recoveryEnabled = false, prefix = 'insecure_'): { service: AuthService, manager: GrpcManager } {
+  const service = new AuthService({ token: `${prefix}${randomUUID()}`, recovery: { enabled: recoveryEnabled } })
   const manager = new GrpcManager({ token: `insecure_${randomUUID()}` })
   sinon.stub(manager, 'stopStream'); sinon.stub(manager, 'stop').resolves(); sinon.stub(manager, 'logout').callsFake(logout)
   sinon.stub(service.store, 'start').callsFake(startStore); sinon.stub(service.store, 'stop').resolves()
@@ -1138,6 +1138,92 @@ for (const recoveryEnabled of [ false, true ]) {
   })
 
   for (const prefix of [ 'puppet_workmock_', 'puppet_mockwecom_' ]) {
+    test(`${prefix} binds rescans to the server login across clock skew, recovery=${recoveryEnabled}`, async t => {
+      const { service, manager } = fixture(undefined, undefined, recoveryEnabled, prefix)
+      const events: string[] = []
+      service.on('login', (): void => { events.push('login') })
+      service.on('scan', (): void => { events.push(service.isLoggedIn ? 'online scan' : 'scan') })
+      const login = (mockLoginId: string): void => {
+        manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A', mockLoginId }))
+      }
+      const scan = (mockLoginId: string, now: number, created = now): void => {
+        manager.emit('data', response(puppet.EventType.EVENT_TYPE_SCAN, {
+          type: PUPPET.types.ScanType.Login,
+          status: PUPPET.types.ScanStatus.Waiting,
+          qrcode: 'mock',
+          mockLoginId,
+          mockServerTimestamp: now,
+          createTimestamp: created,
+          expireTimestamp: created + 60000,
+        }))
+      }
+      try {
+        login('first')
+        await flushStream(service, manager)
+        const ahead = Date.now() + 300000
+        const behind = Date.now() - 300000
+        scan('first', ahead)
+        await flushStream(service, manager)
+        assert.equal(service.isLoggedIn, false)
+        login('second')
+        scan('first', ahead)
+        scan('second', behind, behind - 60000)
+        scan('second', behind, behind + 1)
+        await flushStream(service, manager)
+        assert.equal(service.currentUserId, 'A')
+        scan('second', behind)
+        login('third')
+        manager.emit('data', response(puppet.EventType.EVENT_TYPE_READY, {}))
+        await flushStream(service, manager)
+        assert.deepEqual(events, [ 'login', 'scan', 'login', 'scan', 'login' ])
+        assert.equal(service.currentUserId, 'A')
+        t.pass('only fresh server-owned codes reach the bot')
+      } finally { await bounded(service.cleanup()); sinon.restore() }
+    })
+
+    test(`${prefix} rescan during first account write, recovery=${recoveryEnabled}`, async t => {
+      const { service, manager } = fixture(undefined, undefined, recoveryEnabled, prefix)
+      const entered = deferred()
+      const release = deferred()
+      const events: string[] = []
+      service.on('login', (): void => { events.push('login') })
+      service.on('logout', (): void => { events.push('unexpected logout') })
+      service.on('scan', (): void => {
+        events.push(service.isLoggedIn ? 'online scan' : service.isMockRescan() ? 'rescan' : 'ordinary scan')
+      })
+      const store = service.store.miscellaneous!
+      const get = store.get.bind(store)
+      sinon.stub(store, 'get').callsFake(async (key: string): Promise<string | undefined> => {
+        entered.resolve()
+        await release.promise
+        return get(key)
+      })
+      try {
+        manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A', mockLoginId: 'first' }))
+        await bounded(entered.promise)
+        const now = Date.now()
+        manager.emit('data', response(puppet.EventType.EVENT_TYPE_SCAN, {
+          type: PUPPET.types.ScanType.Login,
+          status: PUPPET.types.ScanStatus.Waiting,
+          qrcode: 'new',
+          mockLoginId: 'first',
+          mockServerTimestamp: now,
+          createTimestamp: now,
+          expireTimestamp: now + 60000,
+        }))
+        manager.emit('data', response(puppet.EventType.EVENT_TYPE_LOGIN, { contactId: 'A', mockLoginId: 'next' }))
+        manager.emit('data', response(puppet.EventType.EVENT_TYPE_READY, {}))
+        release.resolve()
+        await flushStream(service, manager)
+        assert.deepEqual(events, [ 'rescan', 'login' ])
+        assert.equal(service.isMockRescan(), false)
+        assert.equal(service.currentUserId, 'A')
+        assert.equal(await get('accountId'), 'A')
+        if (recoveryEnabled) { assert.equal(service.recoveryState.status, 'ready') }
+        t.pass('only the post-scan login commits')
+      } finally { release.resolve(); await bounded(service.cleanup()); sinon.restore() }
+    })
+
     test(`${prefix} reissues a login QR without server LOGOUT, recovery=${recoveryEnabled}`, async t => {
       const f = await workEasyScanFixture(recoveryEnabled, prefix)
       const corrections: boolean[] = []
